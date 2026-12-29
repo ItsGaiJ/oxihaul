@@ -7,6 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use directories::{ProjectDirs, UserDirs};
+use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 mod channel;
 #[cfg(target_os = "linux")]
@@ -73,6 +74,35 @@ pub fn set_up_notifications(icon: &Path) -> Result<(), Error> {
 /// markup.
 pub fn notify(title: &str, text: &str) -> Result<(), Error> {
     system::notify(title, text)
+}
+
+/// Keeps a window on top of another one of this app, without a taskbar button of
+/// its own. Call it on the main thread, before `owner` closes.
+pub fn stay_above(
+    window: &impl HasWindowHandle,
+    owner: &impl HasWindowHandle,
+) -> Result<(), Error> {
+    let gone = |_| io::Error::from(io::ErrorKind::NotFound);
+    let window = window.window_handle().map_err(gone)?;
+    let owner = owner.window_handle().map_err(gone)?;
+    system::stay_above(window.as_raw(), owner.as_raw())
+}
+
+/// Shows the system's window for choosing a folder, on top of `parent`. Call it
+/// on the main thread. Gives `None` if the user cancels.
+pub fn pick_folder<W: HasWindowHandle + HasDisplayHandle>(
+    parent: &W,
+    start: &Path,
+) -> impl Future<Output = Option<PathBuf>> + use<W> {
+    let mut window = rfd::AsyncFileDialog::new()
+        .set_title("Choose a folder")
+        .set_parent(parent);
+    // The chosen folder may be gone, or on a drive that isn't connected.
+    if let Some(start) = start.ancestors().find(|folder| folder.is_dir()) {
+        window = window.set_directory(start);
+    }
+    let choice = window.pick_folder();
+    async move { choice.await.map(|folder| folder.path().to_path_buf()) }
 }
 
 /// Opens a file the way a double-click would. Only for a file the user chose

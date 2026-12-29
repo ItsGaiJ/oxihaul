@@ -10,6 +10,10 @@ publish.workspace = true
 [dependencies]
 directories = "6.0"
 interprocess = "2.4.11"
+raw-window-handle = "0.6"
+# Without its Wayland feature, which would link a system library into the
+# command line too.
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 thiserror.workspace = true
 
 [target.'cfg(windows)'.dependencies]
@@ -23,6 +27,7 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_IO",
   "Win32_System_Ioctl",
   "Win32_System_Threading",
+  "Win32_UI_WindowsAndMessaging",
 ] }
 widestring = "1.2"
 

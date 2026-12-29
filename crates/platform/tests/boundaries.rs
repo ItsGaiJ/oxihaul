@@ -30,6 +30,7 @@ const LIBRARIES: &[&str] = &[
     "directories",
     "auto-launch",
     "notify-rust",
+    "rfd",
     "global-hotkey",
     "arboard",
     "windows-registry",

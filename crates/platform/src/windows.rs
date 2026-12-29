@@ -17,6 +17,7 @@ use interprocess::local_socket::ListenerOptions;
 use interprocess::os::windows::local_socket::ListenerOptionsExt;
 use interprocess::os::windows::security_descriptor::SecurityDescriptor;
 use notify_rust::Notification;
+use raw_window_handle::RawWindowHandle;
 use widestring::U16CString;
 use windows_registry::CURRENT_USER;
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, LocalFree};
@@ -29,6 +30,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{FILE_SET_SPARSE_BUFFER, FSCTL_SET_SPARSE};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::UI::WindowsAndMessaging::{GWLP_HWNDPARENT, SetWindowLongPtrW};
 
 use crate::Error;
 
@@ -49,6 +51,19 @@ pub fn set_autostart(on: bool) -> Result<(), Error> {
         launcher.disable()
     }
     .map_err(launch_error)
+}
+
+pub fn stay_above(window: RawWindowHandle, owner: RawWindowHandle) -> Result<(), Error> {
+    let (RawWindowHandle::Win32(window), RawWindowHandle::Win32(owner)) = (window, owner) else {
+        return Err(Error::Unsupported("this kind of window"));
+    };
+    // For a window that isn't inside another one, this sets its owner.
+    // SAFETY: both windows exist, because their handles are borrowed from them.
+    // Windows checks the handles itself.
+    unsafe {
+        SetWindowLongPtrW(window.hwnd.get() as _, GWLP_HWNDPARENT, owner.hwnd.get());
+    }
+    Ok(())
 }
 
 fn launcher(name: &str) -> Result<AutoLaunch, Error> {

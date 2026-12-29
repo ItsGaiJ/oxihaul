@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::unix;
 pub use crate::unix::{
     autostart, channel_path, disk_id, notify, private, set_autostart, set_up_notifications,
-    write_all_at,
+    stay_above, write_all_at,
 };
 
 pub fn open_file(path: &Path) -> io::Result<()> {

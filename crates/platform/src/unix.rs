@@ -11,6 +11,7 @@ use std::process::Command;
 use std::thread;
 
 use interprocess::local_socket::ListenerOptions;
+use raw_window_handle::RawWindowHandle;
 
 use crate::Error;
 
@@ -18,6 +19,10 @@ use crate::Error;
 
 pub fn autostart() -> Result<bool, Error> {
     Err(Error::Unsupported("starting at login"))
+}
+
+pub fn stay_above(_window: RawWindowHandle, _owner: RawWindowHandle) -> Result<(), Error> {
+    Err(Error::Unsupported("keeping a window on top of another"))
 }
 
 pub fn set_autostart(_on: bool) -> Result<(), Error> {
