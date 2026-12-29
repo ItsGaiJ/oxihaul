@@ -5,8 +5,9 @@ use std::path::Path;
 
 use crate::unix;
 pub use crate::unix::{
-    autostart, channel_path, disk_id, notify, private, set_autostart, set_up_notifications,
-    stay_above, write_all_at,
+    Job, autostart, channel_path, check_owner, disk_id, notify, private, register_bridge,
+    set_autostart, set_up_notifications, start_detached, stay_above, unregister_bridge,
+    write_all_at,
 };
 
 pub fn open_file(path: &Path) -> io::Result<()> {

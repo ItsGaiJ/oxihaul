@@ -4,32 +4,41 @@ use std::fs::{self, File};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::FileExt;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::ptr::{null_mut, slice_from_raw_parts};
 use std::thread;
 use std::time::Duration;
 
 use auto_launch::{AutoLaunch, AutoLaunchBuilder, WindowsEnableMode};
-use interprocess::local_socket::ListenerOptions;
+use interprocess::local_socket::{ListenerOptions, Stream};
 use interprocess::os::windows::local_socket::ListenerOptionsExt;
 use interprocess::os::windows::security_descriptor::SecurityDescriptor;
 use notify_rust::Notification;
 use raw_window_handle::RawWindowHandle;
 use widestring::U16CString;
 use windows_registry::CURRENT_USER;
-use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, LocalFree};
-use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION, HANDLE_FLAG_INHERIT,
+    LocalFree, SetHandleInformation,
+};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
+};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, OWNER_SECURITY_INFORMATION, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, GetDiskFreeSpaceExW, GetFileInformationByHandle,
     MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{FILE_SET_SPARSE_BUFFER, FSCTL_SET_SPARSE};
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::Threading::{
+    CREATE_BREAKAWAY_FROM_JOB, DETACHED_PROCESS, GetCurrentProcess, OpenProcessToken,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GWLP_HWNDPARENT, SetWindowLongPtrW};
 
 use crate::Error;
@@ -38,6 +47,8 @@ const NAME: &str = "Oxihaul";
 /// Windows shows this app's notifications under the name registered for it.
 const APP_ID: &str = "ItsGaiJ.Oxihaul";
 const APP_IDS: &str = r"Software\Classes\AppUserModelId";
+/// Where Firefox looks for programs it can talk to.
+const FIREFOX_HOSTS: &str = r"Software\Mozilla\NativeMessagingHosts";
 
 pub fn autostart() -> Result<bool, Error> {
     launcher(NAME)?.is_enabled().map_err(launch_error)
@@ -105,6 +116,107 @@ pub fn notify(title: &str, text: &str) -> Result<(), Error> {
         .map_err(|error| io::Error::other(error).into())
 }
 
+pub fn register_bridge(name: &str, manifest: &str, data_dir: &Path) -> Result<(), Error> {
+    let path = std::path::absolute(data_dir.join("firefox.json"))?;
+    // It's right already at nearly every start.
+    if fs::read(&path).ok().as_deref() != Some(manifest.as_bytes()) {
+        fs::write(&path, manifest)?;
+    }
+    let path = path.to_str().ok_or(io::ErrorKind::InvalidFilename);
+    let path = path.map_err(io::Error::from)?;
+    let key = CURRENT_USER
+        .create(format!(r"{FIREFOX_HOSTS}\{name}"))
+        .map_err(io::Error::from)?;
+    if key.get_string("").ok().as_deref() != Some(path) {
+        key.set_string("", path).map_err(io::Error::from)?;
+    }
+    Ok(())
+}
+
+pub fn unregister_bridge(name: &str) -> Result<(), Error> {
+    match CURRENT_USER.remove_tree(format!(r"{FIREFOX_HOSTS}\{name}")) {
+        // The lower half is the usual error number.
+        Err(error) if error.code().0 & 0xFFFF != ERROR_FILE_NOT_FOUND.cast_signed() => {
+            Err(io::Error::from(error).into())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Firefox puts the programs it starts in a job, and ends the whole job when it
+/// closes. The started program leaves that job, or doesn't start at all.
+pub fn start_detached(program: &Path, options: &[&str]) -> io::Result<()> {
+    // Otherwise the new program would hold Firefox's side of our pipes open.
+    let (input, output, errors) = (io::stdin(), io::stdout(), io::stderr());
+    for handle in [
+        input.as_raw_handle(),
+        output.as_raw_handle(),
+        errors.as_raw_handle(),
+    ] {
+        // It fails if there is no such handle, and then there's nothing to do.
+        // SAFETY: the standard handles stay open as long as this process.
+        unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+    }
+    Command::new(program)
+        .args(options)
+        // Not the browser's folder, which would then be in use.
+        .current_dir(program.parent().unwrap_or(Path::new(".")))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS)
+        .spawn()
+        .map(drop)
+}
+
+/// A job with the same limits as the one Firefox uses.
+#[derive(Debug)]
+pub struct Job(OwnedHandle);
+
+impl Job {
+    pub fn new() -> io::Result<Self> {
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+        // SAFETY: both arguments may be missing.
+        let job = unsafe { CreateJobObjectW(null_mut(), null_mut()) };
+        if job.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: this is an open handle that nobody else closes.
+        let job = unsafe { OwnedHandle::from_raw_handle(job) };
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+        // SAFETY: the handle is open and `limits` has the given size.
+        let set = unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size_of_val(&limits) as u32,
+            )
+        };
+        if set == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(job))
+    }
+
+    pub fn add(&self, program: &std::process::Child) -> io::Result<()> {
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        // SAFETY: both handles are open.
+        let added =
+            unsafe { AssignProcessToJobObject(self.0.as_raw_handle(), program.as_raw_handle()) };
+        if added == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
 pub fn open_file(path: &Path) -> io::Result<()> {
     explorer(&format!("\"{}\"", path.display()))
 }
@@ -130,9 +242,47 @@ pub fn channel_path(name: &str) -> io::Result<PathBuf> {
 
 /// Lets only the current user open the pipe. By default, everyone can read it.
 pub fn private(options: ListenerOptions<'_>) -> io::Result<ListenerOptions<'_>> {
+    // The owner is named too, for `check_owner`: when run as administrator, it
+    // would be the group of all administrators.
+    let user = user_sid()?;
     let rules =
-        U16CString::from_str(format!("D:P(A;;GA;;;{})", user_sid()?)).map_err(io::Error::other)?;
+        U16CString::from_str(format!("O:{user}D:P(A;;GA;;;{user})")).map_err(io::Error::other)?;
     Ok(options.security_descriptor(SecurityDescriptor::deserialize(&rules)?))
+}
+
+/// Any user can create a pipe with our name while the app isn't running, and
+/// would then receive cookies. Only the current user can own the right one.
+pub fn check_owner(stream: &Stream) -> io::Result<()> {
+    let Stream::NamedPipe(pipe) = stream;
+    let mut owner = null_mut();
+    let mut description = null_mut();
+    // SAFETY: the pipe is open, and both results are valid for writing.
+    let result = unsafe {
+        GetSecurityInfo(
+            pipe.as_handle().as_raw_handle(),
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut description,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::from_raw_os_error(result.cast_signed()));
+    }
+    // SAFETY: the call succeeded, so `owner` points into `description`, which is
+    // ours to free afterwards.
+    let owner = unsafe {
+        let owner = sid_text(owner);
+        LocalFree(description);
+        owner
+    };
+    if owner? != user_sid()? {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
 }
 
 /// The current user as Windows writes it, such as `S-1-5-21-…-1001`.
@@ -160,14 +310,21 @@ fn user_sid() -> io::Result<String> {
     if read == 0 {
         return Err(io::Error::last_os_error());
     }
-    let mut text = null_mut();
     // SAFETY: Windows filled the buffer with a TOKEN_USER, whose SID points into
     // the same buffer.
-    if unsafe {
+    unsafe {
         let user = &*buffer.as_ptr().cast::<TOKEN_USER>();
-        ConvertSidToStringSidW(user.User.Sid, &mut text)
-    } == 0
-    {
+        sid_text(user.User.Sid)
+    }
+}
+
+/// # Safety
+///
+/// `sid` must point to a valid SID.
+unsafe fn sid_text(sid: PSID) -> io::Result<String> {
+    let mut text = null_mut();
+    // SAFETY: the caller promises a valid SID, and `text` is valid for writing.
+    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: on success, `text` is a string that ends in a zero and is ours to free.
@@ -304,6 +461,9 @@ fn wide(path: &Path) -> io::Result<Vec<u16>> {
 
 #[cfg(test)]
 mod tests {
+    use interprocess::local_socket::GenericFilePath;
+    use interprocess::local_socket::prelude::*;
+
     use super::*;
 
     #[test]
@@ -322,6 +482,122 @@ mod tests {
         assert!(!launcher.is_enabled().unwrap());
         let command = command.unwrap();
         assert!(command.ends_with(" --tray"), "{command}");
+    }
+
+    #[test]
+    fn registering_the_bridge_repairs_what_changed() {
+        // Its own name, so the real registration stays as it is.
+        let name = "oxihaul_platform_test";
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new) = (dir.path().join("old é"), dir.path().join("new"));
+        let found = || {
+            let path = CURRENT_USER
+                .open(format!(r"{FIREFOX_HOSTS}\{name}"))
+                .and_then(|key| key.get_string(""))
+                .ok()?;
+            Some((fs::read_to_string(&path).unwrap(), PathBuf::from(path)))
+        };
+        let mut seen = Vec::new();
+        for (manifest, folder) in [("a", &old), ("a", &old), ("b", &old), ("b", &new)] {
+            fs::create_dir_all(folder).unwrap();
+            let registered = register_bridge(name, manifest, folder);
+            seen.push((registered.is_ok(), found()));
+        }
+        fs::write(new.join("firefox.json"), "damaged").unwrap();
+        let repaired = register_bridge(name, "b", &new);
+        seen.push((repaired.is_ok(), found()));
+        unregister_bridge(name).unwrap();
+        assert_eq!(found(), None);
+        unregister_bridge(name).unwrap();
+
+        let right = |text: &str, folder: &Path| {
+            let path = folder.join("firefox.json");
+            (true, Some((text.to_owned(), path)))
+        };
+        let expected = [
+            right("a", &old),
+            right("a", &old),
+            right("b", &old),
+            right("b", &new),
+            right("b", &new),
+        ];
+        assert_eq!(seen, expected);
+    }
+
+    #[test]
+    fn refuses_a_pipe_of_someone_else() {
+        // One of Windows' own, which every user may open.
+        let name = r"\\.\pipe\wkssvc".to_fs_name::<GenericFilePath>().unwrap();
+        let stream = Stream::connect(name).unwrap();
+        let error = check_owner(&stream).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    const HELPER: &str = "OXIHAUL_TEST_STARTS";
+
+    /// Not a test by itself: the next one runs it in a job, as Firefox does with
+    /// the bridge.
+    #[test]
+    fn helper_that_starts_a_program() {
+        let Some(folder) = env::var_os(HELPER) else {
+            return;
+        };
+        // Wait until this process is in the job.
+        io::stdin().read_line(&mut String::new()).unwrap();
+        let ping = Path::new(&env::var_os("SystemRoot").unwrap()).join(r"System32\ping.exe");
+        start_detached(&ping, &["-n", "60", "127.0.0.1"]).unwrap();
+        fs::write(Path::new(&folder).join("started"), "").unwrap();
+        thread::sleep(Duration::from_secs(60));
+    }
+
+    #[test]
+    fn detached_programs_outlive_the_browser() {
+        use std::io::Read;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut helper = Command::new(env::current_exe().unwrap())
+            .args(["--exact", "windows::tests::helper_that_starts_a_program"])
+            .arg("--nocapture")
+            .env(HELPER, dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let browser = crate::PretendBrowser::new().unwrap();
+        browser.adopt(&helper).unwrap();
+        let pings = || {
+            let list = Command::new("tasklist")
+                .args(["/fo", "csv", "/nh", "/fi", "imagename eq ping.exe"])
+                .output()
+                .unwrap();
+            let list = String::from_utf8_lossy(&list.stdout).into_owned();
+            let id = |line: &str| line.split("\",\"").nth(1)?.parse::<u32>().ok();
+            list.lines().filter_map(id).collect::<Vec<_>>()
+        };
+        let before = pings();
+        std::io::Write::write_all(&mut helper.stdin.take().unwrap(), b"go\n").unwrap();
+        while !dir.path().join("started").exists() {
+            assert!(helper.try_wait().unwrap().is_none(), "the helper failed");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let started = pings();
+        drop(browser);
+        helper.wait().unwrap();
+        // The pipe ends only if the started program didn't keep it open.
+        let mut output = helper.stdout.take().unwrap();
+        output.read_to_end(&mut Vec::new()).unwrap();
+        let left = pings();
+        let new: Vec<u32> = started
+            .into_iter()
+            .filter(|id| !before.contains(id))
+            .collect();
+        for id in &new {
+            let _ = Command::new("taskkill")
+                .args(["/f", "/pid", &id.to_string()])
+                .output();
+        }
+        assert_eq!(new.len(), 1, "one program was started");
+        assert!(left.contains(&new[0]), "it ended with the job");
     }
 
     #[test]

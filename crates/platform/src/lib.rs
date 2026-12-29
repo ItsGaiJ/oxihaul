@@ -2,6 +2,7 @@
 //!
 //! Other crates call these functions and never ask which system they run on.
 
+use std::env;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -68,6 +69,46 @@ pub fn set_autostart(on: bool) -> Result<(), Error> {
 /// Gives notifications Oxihaul's name and icon. Call it once, before [`notify`].
 pub fn set_up_notifications(icon: &Path) -> Result<(), Error> {
     system::set_up_notifications(icon)
+}
+
+/// Tells Firefox about the program that passes its messages to Oxihaul, or
+/// repairs that if it has changed. `manifest` is the JSON text Firefox reads.
+/// On Windows it is kept in `data_dir`.
+pub fn register_bridge(name: &str, manifest: &str, data_dir: &Path) -> Result<(), Error> {
+    system::register_bridge(name, manifest, data_dir)
+}
+
+/// Takes back [`register_bridge`].
+pub fn unregister_bridge(name: &str) -> Result<(), Error> {
+    system::unregister_bridge(name)
+}
+
+/// The path of another program of Oxihaul, which is always next to this one.
+pub fn sibling(name: &str) -> io::Result<PathBuf> {
+    let this = env::current_exe()?;
+    Ok(this.with_file_name(format!("{name}{}", env::consts::EXE_SUFFIX)))
+}
+
+/// Starts a program that goes on when this one ends, even if a browser ends it
+/// together with everything it started. Fails if that can't be promised.
+pub fn start_detached(program: &Path, options: &[&str]) -> io::Result<()> {
+    system::start_detached(program, options)
+}
+
+/// Only for tests: programs started by a pretend browser. When this is dropped, they end the way
+/// Firefox ends the bridge: together with everything they started, except what
+/// was started with [`start_detached`].
+#[derive(Debug)]
+pub struct PretendBrowser(system::Job);
+
+impl PretendBrowser {
+    pub fn new() -> io::Result<Self> {
+        system::Job::new().map(Self)
+    }
+
+    pub fn adopt(&self, program: &std::process::Child) -> io::Result<()> {
+        self.0.add(program)
+    }
 }
 
 /// Shows a notification. The text may come from outside: it is never read as

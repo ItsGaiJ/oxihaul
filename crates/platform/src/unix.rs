@@ -6,16 +6,17 @@ use std::fs::{self, DirBuilder, File};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
 
-use interprocess::local_socket::ListenerOptions;
+use interprocess::local_socket::{ListenerOptions, Stream};
 use raw_window_handle::RawWindowHandle;
 
 use crate::Error;
 
-// Starting at login and notifications arrive in stage 7.
+// Starting at login, notifications and Firefox arrive in stage 7.
 
 pub fn autostart() -> Result<bool, Error> {
     Err(Error::Unsupported("starting at login"))
@@ -35,6 +36,62 @@ pub fn set_up_notifications(_icon: &Path) -> Result<(), Error> {
 
 pub fn notify(_title: &str, _text: &str) -> Result<(), Error> {
     Err(Error::Unsupported("showing notifications"))
+}
+
+pub fn register_bridge(_name: &str, _manifest: &str, _data_dir: &Path) -> Result<(), Error> {
+    Err(Error::Unsupported("catching downloads from Firefox"))
+}
+
+pub fn unregister_bridge(_name: &str) -> Result<(), Error> {
+    Err(Error::Unsupported("catching downloads from Firefox"))
+}
+
+/// Firefox only ends the bridge itself here.
+#[derive(Debug)]
+pub struct Job(std::cell::RefCell<Vec<libc::pid_t>>);
+
+impl Job {
+    #[allow(clippy::unnecessary_wraps)]
+    pub fn new() -> io::Result<Self> {
+        Ok(Self(std::cell::RefCell::default()))
+    }
+
+    pub fn add(&self, program: &std::process::Child) -> io::Result<()> {
+        let id = libc::pid_t::try_from(program.id()).map_err(io::Error::other)?;
+        self.0.borrow_mut().push(id);
+        Ok(())
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        for id in self.0.take() {
+            // SAFETY: this only sends a signal. The number isn't used again
+            // before the test collects its child.
+            unsafe { libc::kill(id, libc::SIGKILL) };
+        }
+    }
+}
+
+/// In a session of its own, signals for this program's group don't reach it.
+pub fn start_detached(program: &Path, options: &[&str]) -> io::Result<()> {
+    let mut command = Command::new(program);
+    command
+        .args(options)
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: `setsid` may be called between fork and exec, and nothing else is.
+    unsafe {
+        command.pre_exec(|| match libc::setsid() {
+            -1 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+    let mut child = command.spawn()?;
+    thread::spawn(move || child.wait());
+    Ok(())
 }
 
 /// Runs a small system program, and collects it when it ends.
@@ -75,6 +132,11 @@ fn private_folder(folder: &Path, user: libc::uid_t) -> io::Result<PathBuf> {
 /// replaced.
 pub fn private(options: ListenerOptions<'_>) -> io::Result<ListenerOptions<'_>> {
     Ok(options.try_overwrite(true))
+}
+
+/// Only the user can put a socket in the folder, so there's nothing to check.
+pub fn check_owner(_stream: &Stream) -> io::Result<()> {
+    Ok(())
 }
 
 pub fn write_all_at(file: &File, data: &[u8], offset: u64) -> io::Result<()> {

@@ -24,9 +24,12 @@ pub fn listen(data_dir: &Path) -> io::Result<Listener> {
     system::private(options)?.create_sync().map(Listener)
 }
 
-/// Reaches the app that keeps its data in `data_dir`. Fails if it isn't running.
+/// Reaches the app that keeps its data in `data_dir`. Fails if it isn't running,
+/// or if another user is pretending to be it.
 pub fn connect(data_dir: &Path) -> io::Result<Stream> {
-    local_socket::Stream::connect(name(data_dir)?).map(Stream)
+    let stream = local_socket::Stream::connect(name(data_dir)?)?;
+    system::check_owner(&stream)?;
+    Ok(Stream(stream))
 }
 
 fn name(data_dir: &Path) -> io::Result<Name<'static>> {
