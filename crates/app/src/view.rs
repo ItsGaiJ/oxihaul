@@ -1,12 +1,18 @@
 //! Turns downloads into the text the window shows.
 
+use jiff::{Timestamp, ZonedDateTime};
 use oxihaul_engine::{Download, Problem, Progress, State};
 
 use crate::ui::{Action, Row, Tone};
 
 /// What is known about a download, from the database and, if it runs here, from
 /// its latest progress.
-pub fn row(download: &Download, progress: Option<&Progress>, speed: u64) -> Row {
+pub fn row(
+    download: &Download,
+    progress: Option<&Progress>,
+    speed: u64,
+    now: &ZonedDateTime,
+) -> Row {
     let state = progress.map_or(download.state, |progress| progress.state);
     let problem = match progress {
         Some(progress) => progress.problem,
@@ -77,6 +83,24 @@ pub fn row(download: &Download, progress: Option<&Progress>, speed: u64) -> Row 
         detail.push_str(text);
     }
 
+    let (what, time) = match download.finished_at {
+        Some(time) if state == State::Done => ("Finished", time),
+        _ => ("Added", download.created_at),
+    };
+    let time =
+        Timestamp::from_second(time).map(|time| time.to_zoned_datetime(now.time_zone().clone()));
+    if let Ok(time) = &time {
+        if !detail.is_empty() {
+            detail.push('\n');
+        }
+        detail.push_str(&format!("{what} {}", time.strftime("%-d %b %Y, %H:%M")));
+    }
+    let date = match time {
+        // Its speed needs the room.
+        Ok(time) if !state.is_active() => short_date(&time, now),
+        _ => String::new(),
+    };
+
     let tone = match (state, problem) {
         (State::Done, _) => Tone::Ok,
         (State::LinkExpired | State::Failed, _) => Tone::Bad,
@@ -94,6 +118,7 @@ pub fn row(download: &Download, progress: Option<&Progress>, speed: u64) -> Row 
         // SQLite counts up from 1, so this never overflows in practice.
         id: i32::try_from(download.id).unwrap_or(i32::MAX),
         name: name.into(),
+        date: date.into(),
         status: status.into(),
         detail: detail.into(),
         tone,
@@ -142,6 +167,18 @@ pub fn bytes(value: u64) -> String {
     format!("{size:.decimals$} {}", UNITS[unit])
 }
 
+/// As short as it can be without becoming unclear.
+fn short_date(time: &ZonedDateTime, now: &ZonedDateTime) -> String {
+    let format = if time.date() == now.date() {
+        "%H:%M"
+    } else if time.year() == now.year() {
+        "%-d %b"
+    } else {
+        "%-d %b %Y"
+    };
+    time.strftime(format).to_string()
+}
+
 fn duration(seconds: u64) -> String {
     match seconds {
         0..60 => format!("{} s", seconds.max(1)),
@@ -153,7 +190,27 @@ fn duration(seconds: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use jiff::civil::date;
+    use jiff::tz::TimeZone;
+
     use super::*;
+
+    #[test]
+    fn dates_are_as_short_as_possible() {
+        let at = |year, month, day, hour| {
+            let time = date(year, month, day).at(hour, 5, 0, 0);
+            time.to_zoned_datetime(TimeZone::UTC).unwrap()
+        };
+        let now = at(2026, 12, 29, 17);
+        for (time, text) in [
+            (at(2026, 12, 29, 9), "09:05"),
+            (at(2026, 12, 28, 23), "28 Dec"),
+            (at(2026, 1, 3, 12), "3 Jan"),
+            (at(2025, 12, 29, 17), "29 Dec 2025"),
+        ] {
+            assert_eq!(short_date(&time, &now), text);
+        }
+    }
 
     #[test]
     fn sizes_stay_short() {

@@ -8,6 +8,8 @@ export enum Action { none, pause, resume, restart }
 export struct Row {
     id: int,
     name: string,
+    // When it finished or was added. Empty while it downloads.
+    date: string,
     // At the right of the name.
     status: string,
     // Under the name, when chosen.

@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+jiff.workspace = true
 oxihaul-engine.workspace = true
 oxihaul-platform.workspace = true
 oxihaul-protocol.workspace = true

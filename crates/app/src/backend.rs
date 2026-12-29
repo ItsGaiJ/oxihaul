@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::io;
 use std::time::Duration;
 
+use jiff::ZonedDateTime;
 use oxihaul_engine::{Download, Engine, Id, NewDownload, Problem, Progress, Running, State};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
@@ -295,6 +296,7 @@ impl Backend {
         }
         let mut total = 0;
         let mut rows = Vec::with_capacity(self.downloads.len());
+        let now = ZonedDateTime::now();
         // Newest first.
         for download in self.downloads.iter().rev() {
             let row = match self.running.get_mut(&download.id) {
@@ -302,9 +304,9 @@ impl Backend {
                     let progress = run.progress.borrow().clone();
                     let speed = run.measure(&progress);
                     total += speed;
-                    view::row(download, Some(&progress), speed)
+                    view::row(download, Some(&progress), speed, &now)
                 }
-                None => view::row(download, None, 0),
+                None => view::row(download, None, 0, &now),
             };
             rows.push(row);
         }

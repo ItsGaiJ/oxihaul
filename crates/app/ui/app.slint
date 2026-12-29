@@ -26,7 +26,7 @@ component DownloadRow inherits Rectangle {
     background: root.chosen ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
     clip: true;
     accessible-role: list-item;
-    accessible-label: "\{entry.name}, \{entry.status}";
+    accessible-label: "\{entry.name}, \{entry.status}, \{entry.date}";
     accessible-item-selected: root.chosen;
     accessible-action-default => {
         root.clicked();
@@ -69,8 +69,19 @@ component DownloadRow inherits Rectangle {
             vertical-alignment: center;
         }
 
+        if entry.date != "": Text {
+            horizontal-stretch: 0;
+            text: entry.date;
+            color: Theme.muted;
+            font-size: Theme.font-small;
+            vertical-alignment: center;
+        }
+
         Text {
             horizontal-stretch: 0;
+            // Wide enough for any size, so the dates line up.
+            min-width: 48px;
+            horizontal-alignment: right;
             text: entry.status;
             color: Theme.tone-color(entry.tone);
             font-size: Theme.font-small;
