@@ -1,0 +1,564 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import { Theme, Tone } from "theme.slint";
+import { Action, LimitChoice, Row } from "types.slint";
+import { Button, Field, IconButton, Icons, Scroller, WindowButtons } from "controls.slint";
+import { Tray } from "tray.slint";
+// Inter, under the SIL Open Font License (fonts/OFL.txt).
+import "../fonts/Inter-Medium.ttf";
+import "../fonts/Inter-SemiBold.ttf";
+
+export { Tray, Action, LimitChoice, Row, Tone }
+
+// The line that opens under the buttons, instead of a dialog.
+export enum Bar { none, add, remove, restart, delete-file, notice }
+
+component DownloadRow inherits Rectangle {
+    in property <Row> entry;
+    in property <bool> chosen;
+    callback clicked;
+    callback double-clicked;
+    // The right mouse button, with its place in the window.
+    callback menu-asked(length, length);
+
+    height: Theme.row-height + (root.chosen ? detail.preferred-height + 4px : 0px);
+    border-radius: Theme.radius-row;
+    background: root.chosen ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+    clip: true;
+    accessible-role: list-item;
+    accessible-label: "\{entry.name}, \{entry.status}";
+    accessible-item-selected: root.chosen;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    // The row itself is the progress bar.
+    Rectangle {
+        x: 0;
+        width: parent.width * Math.clamp(entry.progress, 0, 1);
+        background: Theme.tone-color(entry.tone).with-alpha(0.16);
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+        double-clicked => {
+            root.double-clicked();
+        }
+        pointer-event(event) => {
+            if event.button == PointerEventButton.right && event.kind == PointerEventKind.up {
+                root.menu-asked(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
+    }
+
+    HorizontalLayout {
+        y: 0;
+        height: Theme.row-height;
+        padding-left: 6px;
+        padding-right: 8px;
+        spacing: 8px;
+        Text {
+            horizontal-stretch: 1;
+            min-width: 40px;
+            text: entry.name;
+            color: Theme.text;
+            font-weight: root.chosen ? Theme.weight-strong : Theme.weight-body;
+            overflow: elide;
+            vertical-alignment: center;
+        }
+
+        Text {
+            horizontal-stretch: 0;
+            text: entry.status;
+            color: Theme.tone-color(entry.tone);
+            font-size: Theme.font-small;
+            vertical-alignment: center;
+        }
+    }
+
+    detail := Text {
+        visible: root.chosen;
+        x: 6px;
+        y: Theme.row-height - 2px;
+        width: parent.width - 12px;
+        text: entry.detail;
+        color: Theme.muted;
+        font-size: Theme.font-small;
+        wrap: word-wrap;
+    }
+}
+
+export component MainWindow inherits Window {
+    in property <[Row]> rows;
+    // The chosen download, kept up to date by the Rust side.
+    in property <Row> current;
+    in property <bool> loaded;
+    in property <string> total-speed;
+    in property <string> notice;
+    in property <bool> autostart-supported;
+    in property <bool> autostart;
+    in property <[LimitChoice]> limits;
+    in-out property <Bar> bar;
+
+    callback choose(int);
+    callback add(string);
+    callback pause(int);
+    callback resume(int);
+    callback restart(int);
+    callback remove(int);
+    callback delete-file(int);
+    callback open-file(int);
+    callback open-folder(int);
+    callback copy-link(int);
+    callback pause-all;
+    callback resume-all;
+    callback set-limit(int);
+    callback set-autostart(bool);
+    callback quit;
+    pure callback is-link(string) -> bool;
+
+    property <bool> has-current: root.current.id != 0;
+
+    title: "Oxihaul";
+    icon: @image-url("../assets/icon.png");
+    background: Theme.window;
+    // The buttons share one line with the window's own, as in Okhre Stack.
+    no-frame: true;
+    resize-border-width: 5px;
+    preferred-width: 300px;
+    preferred-height: 136px;
+    min-width: 240px;
+    min-height: 84px;
+    default-font-family: Theme.font;
+    default-font-size: Theme.font-body;
+    default-font-weight: Theme.weight-body;
+
+    // Opens the line for a new link, filled in from the clipboard.
+    public function open-add() {
+        root.bar = Bar.add;
+        link.text = "";
+        link.paste();
+        if !root.is-link(link.text) {
+            link.text = "";
+        }
+        link.take-focus();
+    }
+
+    function close-bar() {
+        root.bar = Bar.none;
+        keys.focus();
+    }
+
+    function add-link() {
+        if link.text != "" {
+            root.add(link.text);
+            root.close-bar();
+        }
+    }
+
+    function toggle() {
+        if root.current.action == Action.pause {
+            root.pause(root.current.id);
+        } else if root.current.action == Action.resume {
+            root.resume(root.current.id);
+        } else if root.current.action == Action.restart {
+            root.bar = Bar.restart;
+        }
+    }
+
+    // Puts text on the clipboard.
+    public function copy(text: string) {
+        clipboard.text = text;
+        clipboard.select-all();
+        clipboard.copy();
+        clipboard.text = "";
+    }
+
+    function ask-remove() {
+        if !root.has-current {
+            return;
+        }
+        if root.current.unfinished {
+            root.bar = Bar.remove;
+        } else {
+            root.remove(root.current.id);
+        }
+    }
+
+    clipboard := TextInput {
+        visible: false;
+        width: 0px;
+        height: 0px;
+    }
+
+    // At the window's corner, so places in the window need no conversion.
+    row-menu := ContextMenuArea {
+        x: 0;
+        y: 0;
+        width: 0px;
+        height: 0px;
+        enabled: false;
+        Menu {
+            if root.current.action == Action.pause: MenuItem {
+                title: "Pause";
+                activated => {
+                    root.pause(root.current.id);
+                }
+            }
+            if root.current.action == Action.resume: MenuItem {
+                title: "Resume";
+                activated => {
+                    root.resume(root.current.id);
+                }
+            }
+            if !root.current.unfinished: MenuItem {
+                title: "Open file";
+                activated => {
+                    root.open-file(root.current.id);
+                }
+            }
+
+            MenuItem {
+                title: "Open folder";
+                activated => {
+                    root.open-folder(root.current.id);
+                }
+            }
+
+            MenuItem {
+                title: "Copy link";
+                activated => {
+                    root.copy-link(root.current.id);
+                }
+            }
+
+            MenuSeparator { }
+
+            if root.current.unfinished: MenuItem {
+                title: "Start again…";
+                activated => {
+                    root.bar = Bar.restart;
+                }
+            }
+
+            MenuItem {
+                title: root.current.unfinished ? "Remove…" : "Remove from list";
+                activated => {
+                    root.ask-remove();
+                }
+            }
+            if !root.current.unfinished: MenuItem {
+                title: "Delete file…";
+                activated => {
+                    root.bar = Bar.delete-file;
+                }
+            }
+        }
+    }
+
+    forward-focus: keys;
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.modifiers.control && (event.text == "v" || event.text == "n") {
+                root.open-add();
+                return accept;
+            }
+            if event.text == Key.Delete {
+                root.ask-remove();
+                return accept;
+            }
+            if event.text == " " {
+                root.toggle();
+                return accept;
+            }
+            if event.text == Key.Escape {
+                root.close-bar();
+                return accept;
+            }
+            return reject;
+        }
+
+        VerticalLayout {
+            // Dragging it moves the window.
+            WindowMoveArea {
+                height: Theme.bar-height;
+                TouchArea {
+                    double-clicked => {
+                        root.maximized = !root.maximized;
+                    }
+                }
+
+                HorizontalLayout {
+                    HorizontalLayout {
+                        horizontal-stretch: 1;
+                        padding: 3px;
+                        padding-left: 7px;
+                        spacing: 2px;
+                        Image {
+                            width: 16px;
+                            source: @image-url("../assets/icon.png");
+                            image-fit: contain;
+                        }
+
+                        Rectangle {
+                            width: 2px;
+                        }
+
+                        IconButton {
+                            icon: Icons.plus;
+                            label: "Add link";
+                            clicked => {
+                                root.open-add();
+                            }
+                        }
+
+                        IconButton {
+                            icon: root.current.action == Action.pause ? Icons.pause : Icons.play;
+                            label: root.current.action == Action.pause ? "Pause" : "Resume";
+                            enabled: root.current.action != Action.none;
+                            clicked => {
+                                root.toggle();
+                            }
+                        }
+
+                        IconButton {
+                            icon: Icons.remove;
+                            label: "Remove";
+                            enabled: root.has-current;
+                            clicked => {
+                                root.ask-remove();
+                            }
+                        }
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.total-speed;
+                            color: Theme.muted;
+                            font-size: Theme.font-small;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        more := IconButton {
+                            icon: Icons.more;
+                            label: "Menu";
+                            clicked => {
+                                menu.show({ x: 0px, y: self.height });
+                            }
+
+                            menu := ContextMenuArea {
+                                enabled: false;
+                                Menu {
+                                    MenuItem {
+                                        title: "Pause all";
+                                        activated => {
+                                            root.pause-all();
+                                        }
+                                    }
+
+                                    MenuItem {
+                                        title: "Resume all";
+                                        activated => {
+                                            root.resume-all();
+                                        }
+                                    }
+
+                                    Menu {
+                                        title: "Speed limit";
+                                        for choice[index] in root.limits: MenuItem {
+                                            title: choice.title;
+                                            checkable: true;
+                                            checked: choice.chosen;
+                                            activated => {
+                                                root.set-limit(index);
+                                            }
+                                        }
+                                    }
+
+                                    MenuSeparator { }
+
+                                    if root.autostart-supported && root.autostart: MenuItem {
+                                        title: "Start at login";
+                                        checkable: true;
+                                        checked: true;
+                                        activated => {
+                                            root.set-autostart(false);
+                                        }
+                                    }
+                                    if root.autostart-supported && !root.autostart: MenuItem {
+                                        title: "Start at login";
+                                        checkable: true;
+                                        activated => {
+                                            root.set-autostart(true);
+                                        }
+                                    }
+
+                                    // Always here, for desktops without a tray.
+                                    MenuItem {
+                                        title: "Quit";
+                                        activated => {
+                                            root.quit();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    WindowButtons {
+                        maximized: root.maximized;
+                        minimize => {
+                            root.minimized = true;
+                        }
+                        maximize => {
+                            root.maximized = !root.maximized;
+                        }
+                        close => {
+                            root.close();
+                        }
+                    }
+                }
+            }
+
+            VerticalLayout {
+                padding: Theme.gap;
+                padding-top: 0px;
+                spacing: Theme.gap;
+
+                HorizontalLayout {
+                    visible: root.bar == Bar.add;
+                    height: root.bar == Bar.add ? Theme.control-height : 0px;
+                    spacing: Theme.gap;
+                    link := Field {
+                        horizontal-stretch: 1;
+                        placeholder: "Paste a link";
+                        accepted => {
+                            root.add-link();
+                        }
+                        cancelled => {
+                            root.close-bar();
+                        }
+                    }
+
+                    Button {
+                        text: "Add";
+                        primary: true;
+                        clicked => {
+                            root.add-link();
+                        }
+                    }
+                }
+
+                if root.bar == Bar.remove || root.bar == Bar.restart || root.bar == Bar.delete-file: HorizontalLayout {
+                    spacing: Theme.gap;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.bar == Bar.remove ? "Delete the unfinished file?" : root.bar == Bar.restart ? "Start again from zero?" : "Delete the finished file?";
+                        color: Theme.text;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    Button {
+                        text: root.bar == Bar.restart ? "Start again" : "Delete";
+                        primary: true;
+                        clicked => {
+                            if root.bar == Bar.remove {
+                                root.remove(root.current.id);
+                            } else if root.bar == Bar.restart {
+                                root.restart(root.current.id);
+                            } else {
+                                root.delete-file(root.current.id);
+                            }
+                            root.close-bar();
+                        }
+                    }
+
+                    Button {
+                        text: "Cancel";
+                        clicked => {
+                            root.close-bar();
+                        }
+                    }
+                }
+
+                if root.bar == Bar.notice: HorizontalLayout {
+                    spacing: Theme.gap;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.notice;
+                        color: Theme.tone-color(Tone.bad);
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        IconButton {
+                            icon: Icons.close;
+                            label: "Close";
+                            clicked => {
+                                root.close-bar();
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    border-radius: Theme.radius;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    background: Theme.card;
+                    clip: true;
+
+                    if root.loaded && root.rows.length == 0: Text {
+                        text: "No downloads yet";
+                        color: Theme.muted;
+                    }
+
+                    Scroller {
+                        x: 2px;
+                        y: 2px;
+                        width: parent.width - 4px;
+                        height: parent.height - 4px;
+                        content-height: list.preferred-height;
+                        list := VerticalLayout {
+                            width: parent.width;
+                            alignment: start;
+                            spacing: 1px;
+                            for entry in root.rows: DownloadRow {
+                                entry: entry;
+                                chosen: entry.id == root.current.id;
+                                clicked => {
+                                    root.choose(entry.id);
+                                    root.close-bar();
+                                }
+                                double-clicked => {
+                                    if entry.unfinished {
+                                        root.toggle();
+                                    } else {
+                                        root.open-file(entry.id);
+                                    }
+                                }
+                                menu-asked(x, y) => {
+                                    root.choose(entry.id);
+                                    root.close-bar();
+                                    row-menu.show({ x: x, y: y });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !root.maximized: Rectangle {
+        border-width: 1px;
+        border-color: Theme.window-edge;
+    }
+}

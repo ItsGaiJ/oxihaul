@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Small controls from Okhre Stack, drawn from Theme.
+
+import { Theme } from "theme.slint";
+
+// Drawn on a 16 px grid: 1 px lines sit on pixel centres (x.5), so they cover
+// one pixel instead of two half-grey ones.
+export global Icons {
+    out property <string> plus: "M8 3v10 M3 8h10";
+    out property <string> pause: "M5.5 3.5v9 M10.5 3.5v9";
+    out property <string> play: "M5 3.5l7 4.5l-7 4.5z";
+    out property <string> remove: "M3 4.5h10 M6.5 4.5v-2h3v2 M4.5 4.5v9h7v-9 M6.5 7v4 M9.5 7v4";
+    out property <string> more: "M3.5 7.5h1v1h-1z M7.5 7.5h1v1h-1z M11.5 7.5h1v1h-1z";
+    out property <string> close: "M4 4l8 8 M12 4l-8 8";
+    out property <string> minimize: "M3 8.5h10";
+    out property <string> maximize: "M3.5 3.5h9v9h-9z";
+    out property <string> restore: "M3.5 5.5h7v7h-7z M5.5 5.5v-2h7v7h-2";
+}
+
+component Icon inherits Path {
+    in property <string> icon;
+    in property <color> color: Theme.text-2;
+    width: 16px;
+    height: 16px;
+    commands: icon;
+    viewbox-width: 16;
+    viewbox-height: 16;
+    stroke: color;
+    stroke-width: 1px;
+    fill: transparent;
+}
+
+export component Button inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary;
+    callback clicked;
+
+    height: Theme.control-height;
+    min-width: label.preferred-width + 18px;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: primary ? Theme.accent-edge : Theme.border-control;
+    drop-shadow-offset-y: 1px;
+    drop-shadow-blur: 2px;
+    drop-shadow-color: primary ? Theme.accent-shadow : Theme.control-shadow;
+    background: primary
+        ? (touch.pressed ? Theme.accent.darker(15%) : touch.has-hover ? Theme.accent.brighter(8%) : Theme.accent)
+        : (touch.pressed ? Theme.control-pressed : touch.has-hover ? Theme.control-hover : Theme.control);
+    accessible-role: button;
+    accessible-label: text;
+    accessible-action-default => {
+        clicked();
+    }
+
+    if root.primary: Rectangle {
+        x: Theme.radius * 0.6;
+        y: 1px;
+        width: parent.width - 2 * self.x;
+        height: 1px;
+        background: Theme.accent-highlight;
+    }
+
+    label := Text {
+        width: parent.width;
+        height: parent.height;
+        text: root.text;
+        color: primary ? Theme.on-accent : Theme.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+export component IconButton inherits Rectangle {
+    in property <string> icon;
+    in property <string> label;
+    in property <bool> enabled: true;
+    callback clicked;
+
+    width: Theme.control-height;
+    height: Theme.control-height;
+    border-radius: Theme.radius;
+    opacity: enabled ? 1 : 0.4;
+    background: touch.pressed ? Theme.pressed : touch.has-hover ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-enabled: enabled;
+    accessible-action-default => {
+        if enabled {
+            clicked();
+        }
+    }
+
+    Icon {
+        icon: root.icon;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component CaptionButton inherits Rectangle {
+    in property <string> icon;
+    in property <string> label;
+    in property <bool> danger;
+    callback clicked;
+
+    width: 28px;
+    background: !touch.has-hover ? transparent : root.danger ? Theme.close-hover : touch.pressed ? Theme.pressed : Theme.hover;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => {
+        clicked();
+    }
+
+    Icon {
+        icon: root.icon;
+        color: root.danger && touch.has-hover ? Theme.on-close : Theme.text-2;
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// Minimize, maximize or restore, and close, for a window without a system frame.
+export component WindowButtons inherits HorizontalLayout {
+    in property <bool> maximized;
+    callback minimize;
+    callback maximize;
+    callback close;
+
+    CaptionButton {
+        icon: Icons.minimize;
+        label: "Minimize";
+        clicked => {
+            root.minimize();
+        }
+    }
+
+    CaptionButton {
+        icon: root.maximized ? Icons.restore : Icons.maximize;
+        label: root.maximized ? "Restore" : "Maximize";
+        clicked => {
+            root.maximize();
+        }
+    }
+
+    CaptionButton {
+        icon: Icons.close;
+        label: "Close";
+        danger: true;
+        clicked => {
+            root.close();
+        }
+    }
+}
+
+// A one-line text input.
+export component Field inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder;
+    callback accepted;
+    callback cancelled;
+
+    height: Theme.control-height;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.border-control;
+    background: Theme.card;
+    clip: true;
+
+    public function paste() {
+        input.paste();
+    }
+    public function take-focus() {
+        input.focus();
+        input.select-all();
+    }
+
+    if root.text == "": Text {
+        x: 8px;
+        width: parent.width - 16px;
+        height: parent.height;
+        text: root.placeholder;
+        color: Theme.muted;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    input := TextInput {
+        x: 8px;
+        width: parent.width - 16px;
+        height: parent.height;
+        color: Theme.text;
+        selection-background-color: Theme.accent;
+        selection-foreground-color: Theme.on-accent;
+        single-line: true;
+        vertical-alignment: center;
+        accessible-label: root.placeholder;
+        accepted => {
+            root.accepted();
+        }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.cancelled();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+// A Flickable with a thin scroll bar while its content is taller than it.
+export component Scroller {
+    in property <length> content-height;
+    property <length> overflow: root.content-height - root.height;
+    property <length> thumb-height: Math.max(20px, root.height * root.height / Math.max(1px, root.content-height));
+    min-height: 0px;
+
+    flick := Flickable {
+        width: root.width;
+        height: root.height;
+        content-width: self.width;
+        content-height: Math.max(self.height, root.content-height);
+        // Dragging would delay every click, and lose quick double-clicks.
+        mouse-drag-pan-enabled: false;
+        @children
+    }
+
+    if root.overflow > 0: Rectangle {
+        x: root.width - self.width;
+        width: 8px;
+
+        Rectangle {
+            x: 3px;
+            y: -flick.content-y / root.overflow * (root.height - root.thumb-height);
+            width: 4px;
+            height: root.thumb-height;
+            border-radius: 2px;
+            background: Theme.muted.with-alpha(drag.has-hover || drag.pressed ? 1 : 0.5);
+        }
+
+        drag := TouchArea {
+            property <length> start;
+            pointer-event(event) => {
+                if event.kind == PointerEventKind.down {
+                    self.start = flick.content-y;
+                }
+            }
+            moved => {
+                if self.pressed {
+                    flick.content-y = Math.clamp(self.start - (self.mouse-y - self.pressed-y) * root.overflow / Math.max(1px, root.height - root.thumb-height), -root.overflow, 0px);
+                }
+            }
+        }
+    }
+}

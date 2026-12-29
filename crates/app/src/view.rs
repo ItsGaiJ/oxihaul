@@ -1,0 +1,196 @@
+//! Turns downloads into the text the window shows.
+
+use oxihaul_engine::{Download, Problem, Progress, State};
+
+use crate::ui::{Action, Row, Tone};
+
+/// What is known about a download, from the database and, if it runs here, from
+/// its latest progress.
+pub fn row(download: &Download, progress: Option<&Progress>, speed: u64) -> Row {
+    let state = progress.map_or(download.state, |progress| progress.state);
+    let problem = match progress {
+        Some(progress) => progress.problem,
+        None => download.problem,
+    };
+    let message = match progress {
+        Some(progress) => progress.message.as_deref(),
+        None => download.message.as_deref(),
+    };
+    let warning = match progress {
+        Some(progress) => progress.warning.as_deref(),
+        None => download.warning.as_deref(),
+    };
+    let received = progress.map_or(download.written, |progress| progress.received);
+    let size = progress
+        .and_then(|progress| progress.size)
+        .or(download.size);
+    let name = progress
+        .and_then(|progress| progress.file_name.as_deref())
+        .or(download.file_name.as_deref())
+        .or(download.wanted_name.as_deref())
+        .unwrap_or("New download");
+    let fraction = match size {
+        _ if state == State::Done => 1.0,
+        Some(size) if size > 0 => received.min(size) as f64 / size as f64,
+        _ => 0.0,
+    };
+    let percent = match size {
+        // Never 100% before it's done.
+        Some(_) => format!("{}%", ((fraction * 100.0) as u32).min(99)),
+        None => bytes(received),
+    };
+
+    let status = match state {
+        State::Queued => "Waiting".into(),
+        State::Connecting => "Connecting".into(),
+        State::Downloading => format!("{percent}  {}/s", bytes(speed)),
+        State::Finishing => "Finishing".into(),
+        State::Done => bytes(size.unwrap_or(received)),
+        State::Paused if problem.is_some() => format!("{percent}  Stopped"),
+        State::Paused => format!("{percent}  Paused"),
+        State::WaitingToRetry => format!("{percent}  Retrying"),
+        State::LinkExpired => "Link expired".into(),
+        State::Failed => "Failed".into(),
+    };
+    let mut detail = Vec::new();
+    if state == State::Done {
+        detail.push(download.folder.display().to_string());
+    } else {
+        match size {
+            Some(size) => detail.push(format!("{} of {}", bytes(received), bytes(size))),
+            None if received > 0 => detail.push("Size not known".into()),
+            None => {}
+        }
+        if let Some(size) = size
+            && state == State::Downloading
+            && speed > 0
+        {
+            let left = size.saturating_sub(received) / speed;
+            detail.push(format!("{} left", duration(left)));
+        }
+    }
+    let mut detail = detail.join(", ");
+    for text in [message, warning].into_iter().flatten() {
+        if !detail.is_empty() {
+            detail.push('\n');
+        }
+        detail.push_str(text);
+    }
+
+    let tone = match (state, problem) {
+        (State::Done, _) => Tone::Ok,
+        (State::LinkExpired | State::Failed, _) => Tone::Bad,
+        (State::WaitingToRetry, _) | (State::Paused, Some(_)) => Tone::Warn,
+        (State::Queued | State::Paused, _) => Tone::Off,
+        _ => Tone::Busy,
+    };
+    let action = match state {
+        State::Done => Action::None,
+        _ if state.is_active() => Action::Pause,
+        _ if needs_restart(problem) => Action::Restart,
+        _ => Action::Resume,
+    };
+    Row {
+        // SQLite counts up from 1, so this never overflows in practice.
+        id: i32::try_from(download.id).unwrap_or(i32::MAX),
+        name: name.into(),
+        status: status.into(),
+        detail: detail.into(),
+        tone,
+        // A finished row needs no bar behind it.
+        progress: if state == State::Done {
+            0.0
+        } else {
+            fraction as f32
+        },
+        action,
+        unfinished: state != State::Done,
+    }
+}
+
+/// Whether going on would only fail again, so starting over is what's left.
+pub fn needs_restart(problem: Option<Problem>) -> bool {
+    matches!(
+        problem,
+        Some(Problem::Changed | Problem::Damaged | Problem::Checksum)
+    )
+}
+
+/// Whether text from the clipboard looks like something to download.
+pub fn is_link(text: &str) -> bool {
+    let text = text.trim();
+    let start = text.get(..8).unwrap_or(text).to_ascii_lowercase();
+    (start.starts_with("http://") || start.starts_with("https://"))
+        && !text.contains(char::is_whitespace)
+}
+
+/// A size the way Windows writes it: 1 KB is 1024 bytes.
+pub fn bytes(value: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if value < 1024 {
+        return format!("{value} B");
+    }
+    let mut size = value as f64 / 1024.0;
+    let mut unit = 0;
+    // 999.5 would be written as 1000.
+    while size >= 999.5 && unit < UNITS.len() - 1 {
+        size /= 1024.0;
+        unit += 1;
+    }
+    // Three digits at most, so the column stays narrow.
+    let decimals = usize::from(size < 99.95);
+    format!("{size:.decimals$} {}", UNITS[unit])
+}
+
+fn duration(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{} s", seconds.max(1)),
+        60..3600 => format!("{} min", seconds.div_ceil(60)),
+        3600..86400 => format!("{} h {} min", seconds / 3600, seconds % 3600 / 60),
+        _ => "more than a day".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_stay_short() {
+        for (value, text) in [
+            (0, "0 B"),
+            (1023, "1023 B"),
+            (1536, "1.5 KB"),
+            (102_349, "100 KB"),
+            (1023 << 10, "1.0 MB"),
+            (150 << 20, "150 MB"),
+            (5 << 30, "5.0 GB"),
+        ] {
+            assert_eq!(bytes(value), text);
+        }
+    }
+
+    #[test]
+    fn times_are_rounded_up() {
+        assert_eq!(duration(0), "1 s");
+        assert_eq!(duration(61), "2 min");
+        assert_eq!(duration(3661), "1 h 1 min");
+        assert_eq!(duration(1 << 40), "more than a day");
+    }
+
+    #[test]
+    fn only_links_are_taken_from_the_clipboard() {
+        assert!(is_link(" https://example.com/a.zip\n"));
+        assert!(is_link("HTTP://example.com"));
+        for text in [
+            "",
+            "é",
+            "httpé€",
+            "ftp://a",
+            "see https://a.com",
+            "https://a.com b",
+        ] {
+            assert!(!is_link(text), "{text}");
+        }
+    }
+}

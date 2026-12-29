@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Every colour and size the window uses: the compact Okhre style of Okhre
+// Stack, in light and dark.
+
+import { Palette } from "std-widgets.slint";
+
+export enum Tone { off, busy, ok, warn, bad }
+
+export global Theme {
+    property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+
+    out property <color> window: dark ? #1d1713 : #f6f2ee;
+    out property <color> card: dark ? #fff5eb0d : #ffffff;
+    out property <color> border: dark ? #fff5eb14 : #3c230f14;
+    out property <color> border-control: dark ? #fff5eb1a : #3c230f1f;
+    out property <color> control: dark ? #fff5eb14 : #ffffff;
+    out property <color> control-hover: dark ? #fff5eb1f : #f3eee9;
+    out property <color> control-pressed: dark ? #fff5eb29 : #ebe4dd;
+    out property <color> control-shadow: dark ? #00000040 : #3c230f1a;
+    out property <color> hover: dark ? #fff5eb12 : #3c230f0d;
+    out property <color> pressed: dark ? #fff5eb1f : #3c230f1a;
+    out property <color> selected: #f28c281f;
+    // The close button under the pointer, as Windows draws it.
+    out property <color> close-hover: #c42b1c;
+    out property <color> on-close: #ffffff;
+    // The line around the window, which has no system frame.
+    out property <color> window-edge: dark ? #ffffff26 : #00000038;
+    out property <color> text: dark ? #f5ede6 : #1f1712;
+    out property <color> text-2: dark ? #d8ccc0 : #4a3b30;
+    out property <color> muted: dark ? #b8aa9c : #66554a;
+    // Light mode needs the dark ochre: #f28c28 is hard to read on white.
+    out property <color> accent: dark ? #f28c28 : #a34e0a;
+    out property <color> on-accent: dark ? #1c1410 : #ffffff;
+    out property <color> accent-highlight: #ffffff4d;
+    out property <color> accent-edge: #ffffff29;
+    out property <color> accent-shadow: #0000004d;
+
+    out property <length> radius: 8px;
+    out property <length> radius-row: 6px;
+    out property <length> control-height: 24px;
+    out property <length> bar-height: 30px;
+    out property <length> row-height: 24px;
+    out property <length> gap: 4px;
+
+    out property <string> font: "Inter";
+    out property <length> font-body: 12px;
+    out property <length> font-small: 11px;
+    // Medium, not Regular: the software renderer draws text unhinted, and
+    // Regular's thin strokes come out faint at this size.
+    out property <int> weight-body: 500;
+    out property <int> weight-strong: 600;
+
+    public pure function tone-color(tone: Tone) -> color {
+        return tone == Tone.ok ? (dark ? #5fd38a : #1a8546)
+            : tone == Tone.busy ? accent
+            : tone == Tone.warn ? (dark ? #f2c94c : #7a4f00)
+            : tone == Tone.bad ? (dark ? #ff9485 : #a82a1c)
+            : muted;
+    }
+}

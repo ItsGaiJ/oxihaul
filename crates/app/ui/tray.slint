@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import { LimitChoice } from "types.slint";
+
+// The tray icon. It has its own globals, so everything it shows is passed in.
+export component Tray inherits SystemTrayIcon {
+    // Downloads running now.
+    in property <int> active;
+    in property <bool> autostart-supported;
+    in property <bool> autostart;
+    in property <[LimitChoice]> limits;
+    callback open-window;
+    callback add-link;
+    callback pause-all;
+    callback resume-all;
+    callback set-limit(int);
+    callback set-autostart(bool);
+    callback quit;
+
+    icon: @image-url("../assets/tray.png");
+    title: "Oxihaul";
+    tooltip: root.active == 0 ? "Oxihaul" : "Oxihaul: \{root.active} downloading";
+    clicked => {
+        root.open-window();
+    }
+
+    Menu {
+        // First, because a click on macOS only opens this menu.
+        MenuItem {
+            title: "Open Oxihaul";
+            activated => {
+                root.open-window();
+            }
+        }
+
+        MenuItem {
+            title: "Add link…";
+            activated => {
+                root.add-link();
+            }
+        }
+
+        MenuSeparator { }
+
+        MenuItem {
+            title: "Pause all";
+            activated => {
+                root.pause-all();
+            }
+        }
+
+        MenuItem {
+            title: "Resume all";
+            activated => {
+                root.resume-all();
+            }
+        }
+
+        Menu {
+            title: "Speed limit";
+            for choice[index] in root.limits: MenuItem {
+                title: choice.title;
+                checkable: true;
+                checked: choice.chosen;
+                activated => {
+                    root.set-limit(index);
+                }
+            }
+        }
+
+        MenuSeparator { }
+
+        // Clicking an item changes its own mark for good, so each state has
+        // its own item.
+        if root.autostart-supported && root.autostart: MenuItem {
+            title: "Start at login";
+            checkable: true;
+            checked: true;
+            activated => {
+                root.set-autostart(false);
+            }
+        }
+        if root.autostart-supported && !root.autostart: MenuItem {
+            title: "Start at login";
+            checkable: true;
+            activated => {
+                root.set-autostart(true);
+            }
+        }
+
+        MenuItem {
+            title: "Quit";
+            activated => {
+                root.quit();
+            }
+        }
+    }
+}
