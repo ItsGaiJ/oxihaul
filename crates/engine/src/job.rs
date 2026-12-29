@@ -19,7 +19,7 @@ use tokio::sync::watch;
 use tokio::task::{JoinSet, spawn_blocking};
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep, sleep_until, timeout};
 
-use crate::http::{self, Answer, Question, Refusal};
+use crate::http::{self, Answer, Question, Refusal, Visitor};
 use crate::limiter::Limiter;
 use crate::lock::Lock;
 use crate::model::ChecksumKind;
@@ -122,6 +122,7 @@ impl Patience {
 pub struct Job {
     inner: Arc<Inner>,
     download: Download,
+    visitor: Visitor,
     limiter: Arc<Limiter>,
     progress: watch::Sender<Progress>,
 }
@@ -155,6 +156,7 @@ impl Job {
         let job = Self {
             inner,
             download,
+            visitor: Visitor::default(),
             limiter,
             progress,
         };
@@ -199,6 +201,7 @@ impl Job {
         if self.was_already_renamed() {
             return Ok(());
         }
+        self.visitor = self.inner.store.visitor(self.download.id).await?;
         let (file, segments, first) = if self.download.written > 0 {
             let (file, segments) = self.reopen().await?;
             (file, segments, None)
@@ -299,6 +302,7 @@ impl Job {
         let answer = loop {
             let question = Question {
                 url: url.clone(),
+                visitor: &self.visitor,
                 page_url: self.download.page_url.as_deref(),
                 range: Some((0, None)),
                 if_range: None,
@@ -474,6 +478,7 @@ impl Job {
         let shared = Arc::new(Shared {
             inner: self.inner.clone(),
             meta: self.meta(),
+            visitor: self.visitor.clone(),
             page_url: self.download.page_url.clone(),
             url: Mutex::new(url),
             segments: Mutex::new(segments),
@@ -880,6 +885,7 @@ enum Exit {
 struct Shared {
     inner: Arc<Inner>,
     meta: Meta,
+    visitor: Visitor,
     page_url: Option<String>,
     url: Mutex<Url>,
     segments: Mutex<Segments>,
@@ -975,6 +981,7 @@ impl Shared {
         let (start, end) = self.lock().range(index);
         let question = Question {
             url: self.url.lock().unwrap().clone(),
+            visitor: &self.visitor,
             page_url: self.page_url.as_deref(),
             range: self.meta.resumable.then_some((start, end)),
             if_range: self.meta.validator(),

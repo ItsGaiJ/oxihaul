@@ -23,10 +23,11 @@ use tokio::sync::watch;
 
 pub use error::Error;
 pub use model::{
-    Appearance, Checksum, Download, Id, NewDownload, Preview, Problem, Progress, Settings, State,
+    Appearance, Checksum, Cookies, Download, Id, NewDownload, Preview, Problem, Progress, Settings,
+    State,
 };
 
-use http::{Answer, Question};
+use http::{Answer, Question, Visitor};
 use job::{Active, Control, Job};
 use limiter::Limiter;
 use lock::Lock;
@@ -127,6 +128,7 @@ impl Engine {
         // The same question a download asks first, so the answer is the same.
         let question = Question {
             url: url.clone(),
+            visitor: &Visitor::default(),
             page_url: None,
             range: Some((0, None)),
             if_range: None,
@@ -159,7 +161,11 @@ impl Engine {
 
     /// Adds a download to the list without starting it.
     pub async fn add(&self, mut new: NewDownload) -> Result<Id, Error> {
-        new.url = http::parse_link(&new.url)?.into();
+        let url = http::parse_link(&new.url)?;
+        // Better to refuse it now than when it starts.
+        let cookies = new.cookies.as_ref().map(|cookies| cookies.0.as_str());
+        Visitor::new(&url, new.user_agent.as_deref(), cookies)?;
+        new.url = url.into();
         // A page link is only sent along, so a bad one isn't worth failing for.
         new.page_url = new
             .page_url
@@ -253,7 +259,10 @@ impl Engine {
         if download.state == State::Done {
             return Err(Error::AlreadyDone(id));
         }
-        self.0.store.set_url(id, url.into()).await?;
+        // Cookies belong to one site, and must not reach another one.
+        let same_site =
+            http::parse_link(&download.url).is_ok_and(|old| old.origin() == url.origin());
+        self.0.store.set_url(id, url.into(), same_site).await?;
         self.0.store.set_state(id, State::Queued, None).await
     }
 

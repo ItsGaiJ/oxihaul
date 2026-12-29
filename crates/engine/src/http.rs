@@ -4,18 +4,18 @@ use std::error::Error as _;
 use std::time::{Duration, SystemTime};
 
 use reqwest::header::{
-    ACCEPT_ENCODING, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, ETAG, HeaderMap,
-    HeaderName, IF_RANGE, LAST_MODIFIED, RANGE, REFERER, RETRY_AFTER,
+    ACCEPT_ENCODING, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, COOKIE, ETAG, HeaderMap,
+    HeaderName, HeaderValue, IF_RANGE, LAST_MODIFIED, RANGE, REFERER, RETRY_AFTER, USER_AGENT,
 };
 use reqwest::{Client, Response, StatusCode, Url};
 
 use crate::{Error, names};
 
-const USER_AGENT: &str = concat!("Oxihaul/", env!("CARGO_PKG_VERSION"));
+const OXIHAUL: &str = concat!("Oxihaul/", env!("CARGO_PKG_VERSION"));
 
 pub fn client(connect_timeout: Duration) -> Result<Client, Error> {
     Client::builder()
-        .user_agent(USER_AGENT)
+        .user_agent(OXIHAUL)
         .connect_timeout(connect_timeout)
         // With HTTP/2, all segments would share one connection.
         .http1_only()
@@ -32,9 +32,37 @@ pub fn parse_link(text: &str) -> Result<Url, Error> {
         .ok_or(Error::BadLink)
 }
 
+/// Who is asking. Some servers only give a file to the program that found it.
+#[derive(Clone, Default)]
+pub struct Visitor {
+    user_agent: Option<HeaderValue>,
+    /// A link on the site the cookies belong to, and the cookies.
+    cookies: Option<(Url, HeaderValue)>,
+}
+
+impl Visitor {
+    /// `url` is the link that `cookies` belong to. Fails for text that can't be
+    /// sent to a server.
+    pub fn new(url: &Url, user_agent: Option<&str>, cookies: Option<&str>) -> Result<Self, Error> {
+        let header = |text: &str| {
+            let mut value =
+                HeaderValue::from_bytes(text.as_bytes()).map_err(|_| Error::BadHeader)?;
+            // Keeps it out of debug output.
+            value.set_sensitive(true);
+            Ok::<_, Error>(value)
+        };
+        let cookies = cookies.map(header).transpose()?;
+        Ok(Self {
+            user_agent: user_agent.map(header).transpose()?,
+            cookies: cookies.map(|cookies| (url.clone(), cookies)),
+        })
+    }
+}
+
 /// What to ask for.
 pub struct Question<'a> {
     pub url: Url,
+    pub visitor: &'a Visitor,
     pub page_url: Option<&'a str>,
     /// First byte, and the byte after the last. `None` asks for the whole file.
     pub range: Option<(u64, Option<u64>)>,
@@ -92,10 +120,21 @@ pub async fn ask(
     question: Question<'_>,
     timeout: Duration,
 ) -> Result<Answer, Refusal> {
+    let origin = question.url.origin();
     let mut request = client
         .get(question.url)
         // Compressed answers would have different byte positions.
         .header(ACCEPT_ENCODING, "identity");
+    if let Some(user_agent) = &question.visitor.user_agent {
+        request = request.header(USER_AGENT, user_agent);
+    }
+    // After a redirect, segments go straight to the last link, which can be on
+    // another site. On the way there, `reqwest` removes the cookies itself.
+    if let Some((home, cookies)) = &question.visitor.cookies
+        && home.origin() == origin
+    {
+        request = request.header(COOKIE, cookies);
+    }
     if let Some((start, end)) = question.range {
         let last = end.map_or(String::new(), |end| (end - 1).to_string());
         request = request.header(RANGE, format!("bytes={start}-{last}"));
@@ -235,7 +274,6 @@ pub fn describe(error: &reqwest::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reqwest::header::HeaderValue;
 
     #[test]
     fn accepts_only_web_links() {
@@ -292,6 +330,7 @@ mod tests {
         let question = Question {
             // Nothing listens on port 1.
             url: parse_link("http://127.0.0.1:1/secret?token=abc").unwrap(),
+            visitor: &Visitor::default(),
             page_url: None,
             range: None,
             if_range: None,

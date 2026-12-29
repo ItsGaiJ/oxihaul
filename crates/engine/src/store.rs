@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, TransactionBehavior, params};
 use tokio::sync::oneshot;
 
+use crate::http::{Visitor, parse_link};
 use crate::names::fold;
 use crate::segments::Saved;
 use crate::{Appearance, Download, Error, Id, NewDownload, Problem, Settings, State};
@@ -18,10 +19,18 @@ use crate::{Appearance, Download, Error, Id, NewDownload, Problem, Settings, Sta
 /// How long to wait for other processes that use the database.
 const LONGEST_WAIT: Duration = Duration::from_secs(10);
 
-/// Raise this and add a migration when a table changes.
-const SCHEMA_VERSION: i64 = 1;
+/// Each one brings the database to the next version, starting from an empty one.
+/// Add another when a table changes, and never edit those that were released.
+const MIGRATIONS: [&str; 2] = [VERSION_1, VERSION_2];
+const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
-const SCHEMA: &str = "
+/// How the browser introduced itself, for downloads that came from one.
+const VERSION_2: &str = "
+ALTER TABLE downloads ADD COLUMN user_agent TEXT;
+ALTER TABLE downloads ADD COLUMN cookies TEXT;
+";
+
+const VERSION_1: &str = "
 CREATE TABLE categories (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
@@ -133,8 +142,9 @@ impl Store {
         self.run(move |db| {
             db.execute(
                 "INSERT INTO downloads
-                 (url, page_url, folder, wanted_name, checksum, speed_limit, connections, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 (url, page_url, folder, wanted_name, checksum, speed_limit, connections, created_at,
+                  user_agent, cookies)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     new.url,
                     new.page_url,
@@ -144,6 +154,8 @@ impl Store {
                     new.speed_limit.map(signed),
                     new.connections,
                     now(),
+                    new.user_agent,
+                    new.cookies.map(|cookies| cookies.0),
                 ],
             )?;
             Ok(db.last_insert_rowid())
@@ -158,6 +170,28 @@ impl Store {
         })
         .await?
         .ok_or(Error::NoSuchDownload(id))
+    }
+
+    /// Who to be when asking for this download. Kept apart from [`Self::get`],
+    /// so cookies don't travel through the rest of the app.
+    pub async fn visitor(&self, id: Id) -> Result<Visitor, Error> {
+        type Found = (String, Option<String>, Option<String>);
+        let found: Option<Found> = self
+            .run(move |db| {
+                db.query_row(
+                    "SELECT url, user_agent, cookies FROM downloads WHERE id = ?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+            })
+            .await?;
+        let (url, user_agent, cookies) = found.ok_or(Error::NoSuchDownload(id))?;
+        Visitor::new(
+            &parse_link(&url)?,
+            user_agent.as_deref(),
+            cookies.as_deref(),
+        )
     }
 
     pub async fn list(&self) -> Result<Vec<Download>, Error> {
@@ -212,6 +246,9 @@ impl Store {
                 ],
             )?;
             db.pragma_update(None, "synchronous", "FULL")?;
+            if state == State::Done {
+                forget_cookies(db, id)?;
+            }
             Ok(())
         })
         .await
@@ -304,8 +341,11 @@ impl Store {
         .await
     }
 
-    pub async fn set_url(&self, id: Id, url: String) -> Result<(), Error> {
+    pub async fn set_url(&self, id: Id, url: String, keep_cookies: bool) -> Result<(), Error> {
         self.run(move |db| {
+            if !keep_cookies {
+                forget_cookies(db, id)?;
+            }
             db.execute(
                 "UPDATE downloads SET url = ?2 WHERE id = ?1",
                 params![id, url],
@@ -344,6 +384,7 @@ impl Store {
 
     pub async fn delete(&self, id: Id) -> Result<(), Error> {
         self.run(move |db| {
+            forget_cookies(db, id)?;
             db.execute("DELETE FROM downloads WHERE id = ?1", [id])?;
             Ok(())
         })
@@ -486,18 +527,35 @@ fn prepare(db: &mut Connection) -> Result<(), Error> {
     // Survive power cuts, not just crashes.
     db.pragma_update(None, "synchronous", "FULL")?;
     db.pragma_update(None, "foreign_keys", true)?;
+    // Overwrite what is deleted, because of the cookies.
+    db.pragma_update(None, "secure_delete", true)?;
 
     let change = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = change.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    match version {
-        0 => {
-            change.execute_batch(SCHEMA)?;
-            change.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    let missing = usize::try_from(version)
+        .ok()
+        .and_then(|version| MIGRATIONS.get(version..))
+        .ok_or(Error::NewerDatabase)?;
+    if !missing.is_empty() {
+        for migration in missing {
+            change.execute_batch(migration)?;
         }
-        SCHEMA_VERSION => {}
-        _ => return Err(Error::NewerDatabase),
+        change.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     change.commit()?;
+    Ok(())
+}
+
+/// Removes the cookies of a download, also from the write-ahead log.
+fn forget_cookies(db: &Connection, id: Id) -> rusqlite::Result<()> {
+    let changed = db.execute(
+        "UPDATE downloads SET cookies = NULL WHERE id = ?1 AND cookies IS NOT NULL",
+        [id],
+    )?;
+    if changed > 0 {
+        // If another process is reading right now, the log is emptied later.
+        db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+    }
     Ok(())
 }
 
@@ -674,6 +732,29 @@ mod tests {
                     });
                 }
             });
+        }
+    }
+
+    #[tokio::test]
+    async fn updates_a_database_from_the_first_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(VERSION_1).unwrap();
+        db.pragma_update(None, "user_version", 1).unwrap();
+        let old =
+            "INSERT INTO downloads (url, folder, created_at) VALUES ('http://a.test/b', 'c', 7)";
+        db.execute(old, []).unwrap();
+        drop(db);
+        // The second time, nothing is left to do.
+        for _ in 0..2 {
+            let store = Store::open(&path).unwrap();
+            let download = store.get(1).await.unwrap();
+            assert_eq!(
+                (download.url.as_str(), download.created_at),
+                ("http://a.test/b", 7)
+            );
+            store.visitor(1).await.unwrap();
         }
     }
 

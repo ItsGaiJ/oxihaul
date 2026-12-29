@@ -27,6 +27,13 @@ pub struct Behaviour {
     pub etag: Option<String>,
     pub last_modified: Option<String>,
     pub content_disposition: Option<String>,
+    pub content_type: Option<String>,
+    /// Send this text instead of made-up data. Its length must be `size`.
+    pub text: Option<String>,
+    /// Answer with `403` unless the request has this `Cookie` header.
+    pub needs_cookie: Option<String>,
+    /// Sent as `Set-Cookie`.
+    pub set_cookie: Option<String>,
     /// Close the connection after this many body bytes.
     pub drop_after: Option<u64>,
     /// How many more connections to drop.
@@ -66,6 +73,10 @@ impl Behaviour {
             etag: Some("\"v1\"".into()),
             last_modified: Some("Tue, 01 Dec 2026 10:00:00 GMT".into()),
             content_disposition: None,
+            content_type: None,
+            text: None,
+            needs_cookie: None,
+            set_cookie: None,
             drop_after: None,
             drops_left: u32::MAX,
             speed: None,
@@ -83,8 +94,24 @@ impl Behaviour {
         }
     }
 
+    /// A page to show in a browser.
+    pub fn page(html: impl Into<String>) -> Self {
+        let html = html.into();
+        Self {
+            content_type: Some("text/html; charset=utf-8".into()),
+            etag: None,
+            last_modified: None,
+            text: Some(html.clone()),
+            ..Self::new(html.len() as u64)
+        }
+    }
+
     /// The file's bytes from `offset`.
     pub fn read(&self, offset: u64, length: usize) -> Vec<u8> {
+        if let Some(text) = &self.text {
+            let start = offset as usize;
+            return text.as_bytes()[start..start + length].to_vec();
+        }
         let first = offset / 8;
         let skip = (offset % 8) as usize;
         let words = (skip + length).div_ceil(8) as u64;
@@ -125,6 +152,8 @@ fn mix(seed: u64, index: u64) -> u64 {
 /// A request as the server saw it.
 #[derive(Clone, Debug)]
 pub struct Request {
+    pub at: std::time::Instant,
+    pub method: String,
     pub headers: HashMap<String, String>,
     /// Status the server answered with, or 0 for no answer.
     pub status: u16,
@@ -199,6 +228,10 @@ impl TestServer {
         change(&mut self.files.lock().unwrap().get_mut(path).unwrap().behaviour);
     }
 
+    pub fn behaviour(&self, path: &str) -> Behaviour {
+        self.files.lock().unwrap()[path].behaviour.clone()
+    }
+
     pub fn stats(&self, path: &str) -> Stats {
         self.files.lock().unwrap()[path].stats.clone()
     }
@@ -227,18 +260,22 @@ impl Drop for Active<'_> {
 async fn serve(mut stream: TcpStream, files: &Files) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let mut waiting = Vec::new();
-    while let Some((path, headers)) = read_request(&mut stream, &mut waiting).await? {
-        if !answer(&mut stream, files, &path, headers).await? {
+    while let Some(request) = read_request(&mut stream, &mut waiting).await? {
+        if !answer(&mut stream, files, request).await? {
             break;
         }
     }
     Ok(())
 }
 
-async fn read_request(
-    stream: &mut TcpStream,
-    waiting: &mut Vec<u8>,
-) -> io::Result<Option<(String, HashMap<String, String>)>> {
+/// A request that was just read.
+struct Asked {
+    method: String,
+    path: String,
+    headers: HashMap<String, String>,
+}
+
+async fn read_request(stream: &mut TcpStream, waiting: &mut Vec<u8>) -> io::Result<Option<Asked>> {
     let end = loop {
         if let Some(end) = waiting.windows(4).position(|w| w == b"\r\n\r\n") {
             break end;
@@ -250,16 +287,30 @@ async fn read_request(
     let head = String::from_utf8_lossy(&waiting[..end]).into_owned();
     waiting.drain(..end + 4);
     let mut lines = head.split("\r\n");
-    let target = lines
-        .next()
-        .and_then(|line| line.split(' ').nth(1))
-        .unwrap_or("/");
+    let mut first = lines.next().unwrap_or_default().split(' ');
+    let method = first.next().unwrap_or_default().to_owned();
+    let target = first.next().unwrap_or("/");
     let path = target.split('?').next().unwrap_or("/").to_owned();
-    let headers = lines
+    let headers: HashMap<_, _> = lines
         .filter_map(|line| line.split_once(':'))
         .map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_owned()))
         .collect();
-    Ok(Some((path, headers)))
+    // Forms send a body, which doesn't matter here.
+    let body = headers
+        .get("content-length")
+        .and_then(|length: &String| length.parse().ok())
+        .unwrap_or(0);
+    while waiting.len() < body {
+        if stream.read_buf(waiting).await? == 0 {
+            return Ok(None);
+        }
+    }
+    waiting.drain(..body);
+    Ok(Some(Asked {
+        method,
+        path,
+        headers,
+    }))
 }
 
 /// What to send, decided while the file list is locked.
@@ -292,6 +343,11 @@ fn plan(entry: &mut Entry, headers: &HashMap<String, String>) -> Plan {
     if let Some(target) = &file.redirect {
         return empty(302, format!("Location: {target}\r\n"));
     }
+    if let Some(cookie) = &file.needs_cookie
+        && headers.get("cookie") != Some(cookie)
+    {
+        return empty(403, String::new());
+    }
     let crowded = file
         .max_connections
         .is_some_and(|most| entry.stats.active > most);
@@ -310,6 +366,8 @@ fn plan(entry: &mut Entry, headers: &HashMap<String, String>) -> Plan {
         ("ETag", &file.etag),
         ("Last-Modified", &file.last_modified),
         ("Content-Disposition", &file.content_disposition),
+        ("Content-Type", &file.content_type),
+        ("Set-Cookie", &file.set_cookie),
     ] {
         if let Some(value) = value {
             head += &format!("{name}: {value}\r\n");
@@ -363,34 +421,29 @@ fn plan(entry: &mut Entry, headers: &HashMap<String, String>) -> Plan {
 }
 
 /// Decides on an answer and counts the request. `None` means there's no such file.
-fn accept<'a>(
-    files: &'a Files,
-    path: &'a str,
-    headers: HashMap<String, String>,
-) -> Option<(Plan, bool, Active<'a>)> {
+fn accept<'a>(files: &'a Files, asked: &'a Asked) -> Option<(Plan, bool, Active<'a>)> {
     let mut files_now = files.lock().unwrap();
+    let path = asked.path.as_str();
     let entry = files_now.get_mut(path)?;
     entry.stats.active += 1;
     let silent = entry.behaviour.silent;
-    let plan = plan(entry, &headers);
+    let plan = plan(entry, &asked.headers);
     if plan.behaviour.is_some() {
         entry.stats.most_active = entry.stats.most_active.max(entry.stats.active);
     }
     entry.stats.requests.push(Request {
-        headers,
+        at: std::time::Instant::now(),
+        method: asked.method.clone(),
+        headers: asked.headers.clone(),
         status: if silent { 0 } else { plan.status },
     });
     Some((plan, silent, Active { files, path }))
 }
 
 /// Returns whether the connection can take another request.
-async fn answer(
-    stream: &mut TcpStream,
-    files: &Files,
-    path: &str,
-    headers: HashMap<String, String>,
-) -> io::Result<bool> {
-    let Some((plan, silent, _active)) = accept(files, path, headers) else {
+async fn answer(stream: &mut TcpStream, files: &Files, asked: Asked) -> io::Result<bool> {
+    let path = asked.path.as_str();
+    let Some((plan, silent, _active)) = accept(files, &asked) else {
         let reply = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
         stream.write_all(reply).await?;
         return Ok(true);

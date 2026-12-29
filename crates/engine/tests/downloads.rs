@@ -4,7 +4,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use oxihaul_engine::{Config, Engine, Error, Id, NewDownload, Problem, Progress, Running, State};
+use oxihaul_engine::{
+    Config, Cookies, Engine, Error, Id, NewDownload, Problem, Progress, Running, State,
+};
 use oxihaul_test_server::{Behaviour, TestServer};
 use tempfile::TempDir;
 
@@ -501,6 +503,136 @@ async fn redirects() {
     // Segments go straight to the target.
     assert_eq!(test.server.stats("/link").requests.len(), 1);
     assert!(test.server.stats("/real%20name.bin").requests.len() > 1);
+}
+
+const COOKIE: &str = "session=5ecret-c00kie; é=1";
+
+fn with_cookies(new: NewDownload) -> NewDownload {
+    NewDownload {
+        cookies: Some(Cookies::new(COOKIE)),
+        user_agent: Some("Firefox/162.0".into()),
+        ..new
+    }
+}
+
+/// Everything the database holds on disk, including its log.
+fn database(test: &Setup) -> Vec<u8> {
+    ["oxihaul.db", "oxihaul.db-wal"]
+        .iter()
+        .flat_map(|name| fs::read(test.config.data_dir.join(name)).unwrap_or_default())
+        .collect()
+}
+
+fn contains(data: &[u8], text: &str) -> bool {
+    data.windows(text.len()).any(|part| part == text.as_bytes())
+}
+
+#[tokio::test]
+async fn cookies_are_sent_and_then_forgotten() {
+    let test = Setup::new().await;
+    let file = Behaviour {
+        needs_cookie: Some(COOKIE.into()),
+        ..Behaviour::new(10 * MB)
+    };
+    let new = with_cookies(test.new_download("/a.bin", &file));
+    assert!(
+        !format!("{new:?}").contains("5ecret"),
+        "cookies are private"
+    );
+    let id = test.engine.add(new).await.unwrap();
+    assert!(contains(&database(&test), "5ecret"), "it survives a crash");
+    // Continuing needs them again.
+    test.server
+        .change("/a.bin", |file| file.speed = Some(MB / 2));
+    let running = test.engine.start(id).await.unwrap();
+    let some = |now: &Progress| now.received > MB;
+    running.progress().wait_for(some).await.unwrap();
+    test.engine.pause(id).await.unwrap();
+    test.server.change("/a.bin", |file| file.speed = None);
+    assert_done(&test.resume(id).await);
+
+    test.check("a.bin", &file);
+    let requests = test.server.stats("/a.bin").requests;
+    assert!(requests.len() > 2);
+    for request in requests {
+        assert_eq!(request.headers["cookie"], COOKIE);
+        assert_eq!(request.headers["user-agent"], "Firefox/162.0");
+    }
+    assert!(!contains(&database(&test), "5ecret"), "they are gone");
+}
+
+#[tokio::test]
+async fn removing_a_download_forgets_its_cookies() {
+    let test = Setup::new().await;
+    let new = with_cookies(test.new_download("/a.bin", &Behaviour::new(MB)));
+    let id = test.engine.add(new).await.unwrap();
+    test.engine.remove(id, false).await.unwrap();
+    assert!(!contains(&database(&test), "5ecret"));
+}
+
+#[tokio::test]
+async fn cookies_never_reach_another_site() {
+    let test = Setup::new().await;
+    let elsewhere = TestServer::start().await;
+    let file = Behaviour::new(10 * MB);
+    let away = Behaviour {
+        redirect: Some(elsewhere.add("/a.bin", file.clone())),
+        ..Behaviour::new(0)
+    };
+    // From the first site to itself, and only then away.
+    let first = Behaviour {
+        redirect: Some(test.server.add("/away", away)),
+        ..Behaviour::new(0)
+    };
+    let running = test
+        .begin(with_cookies(test.new_download("/first", &first)))
+        .await;
+    assert_done(&running.ended().await);
+    test.check("a.bin", &file);
+    for path in ["/first", "/away"] {
+        let requests = test.server.stats(path).requests;
+        assert_eq!(requests[0].headers["cookie"], COOKIE, "{path}");
+    }
+    let requests = elsewhere.stats("/a.bin").requests;
+    assert!(requests.len() > 1, "several connections");
+    for request in requests {
+        assert!(!request.headers.contains_key("cookie"), "{request:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_replaced_link_keeps_cookies_only_on_the_same_site() {
+    let test = Setup::new().await;
+    let elsewhere = TestServer::start().await;
+    let file = Behaviour::new(MB);
+    let new = with_cookies(test.new_download("/a.bin", &file));
+    let id = test.engine.add(new).await.unwrap();
+    let same = test.server.add("/b.bin", file.clone());
+    test.engine.replace_link(id, &same).await.unwrap();
+    assert!(contains(&database(&test), "5ecret"));
+
+    let other = elsewhere.add("/c.bin", file.clone());
+    test.engine.replace_link(id, &other).await.unwrap();
+    assert!(!contains(&database(&test), "5ecret"));
+    assert_done(&test.resume(id).await);
+    let requests = elsewhere.stats("/c.bin").requests;
+    assert!(!requests[0].headers.contains_key("cookie"));
+}
+
+#[tokio::test]
+async fn cookies_cannot_add_other_headers() {
+    let test = Setup::new().await;
+    let link = test.server.add("/a.bin", Behaviour::new(MB));
+    for (cookies, agent) in [("a=1\r\nHost: b.test", "x"), ("a=1", "x\ny: 1")] {
+        let new = NewDownload {
+            cookies: Some(Cookies::new(cookies)),
+            user_agent: Some(agent.into()),
+            ..NewDownload::new(&link, &test.files)
+        };
+        let error = test.engine.add(new).await.unwrap_err();
+        assert!(matches!(error, Error::BadHeader), "{error}");
+    }
+    assert!(test.engine.list().await.unwrap().is_empty());
 }
 
 #[tokio::test]

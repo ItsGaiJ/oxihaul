@@ -76,12 +76,33 @@ stored_enum! {
     }
 }
 
+/// The cookies for one link, as a browser would send them: `a=1; b=2`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Cookies(pub(crate) String);
+
+impl Cookies {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self(text.into())
+    }
+}
+
+/// They are as good as a password, so they never end up in a log.
+impl fmt::Debug for Cookies {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Cookies")
+    }
+}
+
 /// What to download.
 #[derive(Clone, Debug)]
 pub struct NewDownload {
     pub url: String,
     /// The page the link was found on.
     pub page_url: Option<String>,
+    /// Sent only to the site of `url`, and forgotten when the download is done.
+    pub cookies: Option<Cookies>,
+    /// How the browser introduces itself to servers.
+    pub user_agent: Option<String>,
     pub folder: PathBuf,
     /// Used instead of the name the server gives.
     pub file_name: Option<String>,
@@ -97,6 +118,8 @@ impl NewDownload {
         Self {
             url: url.into(),
             page_url: None,
+            cookies: None,
+            user_agent: None,
             folder: folder.into(),
             file_name: None,
             checksum: None,

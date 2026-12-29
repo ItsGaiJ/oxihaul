@@ -14,6 +14,8 @@ pub enum Error {
     Network(String),
     #[error("only http and https links work")]
     BadLink,
+    #[error("the browser sent cookies or a name for itself that can't be used")]
+    BadHeader,
     /// Why a server didn't give a file, as a sentence.
     #[error("{0}")]
     Refused(String),
