@@ -602,7 +602,7 @@ async fn one_download_can_be_limited() {
     let start = Instant::now();
     assert_done(&test.begin(limited).await.ended().await);
     let seconds = start.elapsed().as_secs_f64();
-    assert!((1.7..8.0).contains(&seconds), "{seconds}");
+    assert!((1.9..8.0).contains(&seconds), "{seconds}");
     test.check("a.bin", &file);
 }
 
@@ -616,7 +616,25 @@ async fn all_downloads_share_the_global_limit() {
     assert_done(&a.ended().await);
     assert_done(&b.ended().await);
     let seconds = start.elapsed().as_secs_f64();
-    assert!((1.7..8.0).contains(&seconds), "{seconds}");
+    assert!((1.9..8.0).contains(&seconds), "{seconds}");
+}
+
+#[tokio::test]
+async fn small_files_count_towards_the_limit() {
+    let test = Setup::with(|config| config.speed_limit = Some(10_000)).await;
+    // Each of these arrives in a single piece.
+    let file = Behaviour::new(5_000);
+    let new = test.new_download("/a.bin", &file);
+    let start = Instant::now();
+    let mut running = Vec::new();
+    for _ in 0..4 {
+        running.push(test.begin(new.clone()).await);
+    }
+    for download in running {
+        assert_done(&download.ended().await);
+    }
+    let seconds = start.elapsed().as_secs_f64();
+    assert!(seconds > 1.9, "{seconds}");
 }
 
 #[tokio::test]

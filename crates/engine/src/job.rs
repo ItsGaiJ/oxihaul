@@ -941,18 +941,21 @@ impl Shared {
             let due = buffer.len() >= BUFFER
                 || last_write.elapsed() >= WRITE_EVERY
                 || self.lock().reaches_end(index, buffer.len() as u64);
+            let mut more = true;
             if due {
-                if !self.write(index, &mut buffer).await? {
-                    return Ok(());
-                }
+                more = self.write(index, &mut buffer).await?;
                 last_write = Instant::now();
             }
+            // Count the last bytes too, or small files would ignore the limit.
             tokio::select! {
                 _ = stopped.wait_for(|stop| *stop) => break Err(Exit::Stopped),
                 () = async {
                     self.limiter.take(bytes.len()).await;
                     self.inner.limiter.take(bytes.len()).await;
                 } => {}
+            }
+            if !more {
+                return Ok(());
             }
         };
 
