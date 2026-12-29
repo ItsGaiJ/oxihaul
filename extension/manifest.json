@@ -1,0 +1,27 @@
+{
+  "manifest_version": 2,
+  "name": "Oxihaul",
+  "version": "0.1.0",
+  "description": "Hands downloads over to the Oxihaul download manager.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "oxihaul@itsgaij",
+      "strict_min_version": "140.0",
+      "data_collection_permissions": {
+        "required": ["none"]
+      }
+    }
+  },
+  "permissions": ["<all_urls>", "nativeMessaging", "webRequest", "webRequestBlocking"],
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["links.js"],
+      "all_frames": true,
+      "run_at": "document_start"
+    }
+  ]
+}
