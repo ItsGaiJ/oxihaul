@@ -12,6 +12,7 @@ publish = false
 [workspace.dependencies]
 oxihaul-engine = { path = "crates/engine" }
 oxihaul-platform = { path = "crates/platform" }
+oxihaul-protocol = { path = "crates/protocol" }
 oxihaul-test-server = { path = "tests/server" }
 
 clap = { version = "4.6", features = ["derive", "env"] }
@@ -21,6 +22,8 @@ percent-encoding = "2.3"
 # No HTTP/2 feature: segments need one connection each.
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "system-proxy"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 sha2 = "0.11"
 tempfile = "3.27"
 thiserror = "2.0"
