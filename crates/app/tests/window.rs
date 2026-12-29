@@ -155,6 +155,27 @@ async fn opening_and_closing_the_window_20_times_leaves_a_download_alone() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn starting_many_at_once_leaves_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut started: Vec<Child> = (0..4)
+        .map(|_| command(&dir, &[]).spawn().unwrap())
+        .collect();
+    wait_until("leave one", || {
+        started.retain_mut(|child| match child.try_wait().unwrap() {
+            Some(status) => {
+                assert!(status.success());
+                false
+            }
+            None => true,
+        });
+        started.len() == 1
+    });
+    let quit = command(&dir, &["--quit"]).status().unwrap();
+    assert!(quit.success());
+    assert!(started[0].wait().unwrap().success());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_second_start_shows_the_window_of_the_first() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = App::start(dir, &[]);

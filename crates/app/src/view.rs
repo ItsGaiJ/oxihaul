@@ -1,5 +1,7 @@
 //! Turns downloads into the text the window shows.
 
+use std::path::{Component, Path, PathBuf};
+
 use jiff::{Timestamp, ZonedDateTime};
 use oxihaul_engine::{Download, Problem, Progress, State};
 
@@ -59,9 +61,7 @@ pub fn row(
         State::Failed => "Failed".into(),
     };
     let mut detail = Vec::new();
-    if state == State::Done {
-        detail.push(download.folder.display().to_string());
-    } else {
+    if state != State::Done {
         match size {
             Some(size) => detail.push(format!("{} of {}", bytes(received), bytes(size))),
             None if received > 0 => detail.push("Size not known".into()),
@@ -89,12 +89,10 @@ pub fn row(
     };
     let time =
         Timestamp::from_second(time).map(|time| time.to_zoned_datetime(now.time_zone().clone()));
-    if let Ok(time) = &time {
-        if !detail.is_empty() {
-            detail.push('\n');
-        }
-        detail.push_str(&format!("{what} {}", time.strftime("%-d %b %Y, %H:%M")));
-    }
+    let dated = match &time {
+        Ok(time) => format!("{what} {}", time.strftime("%-d %b %Y, %H:%M")),
+        Err(_) => String::new(),
+    };
     let date = match time {
         // Its speed needs the room.
         Ok(time) if !state.is_active() => short_date(&time, now),
@@ -105,7 +103,8 @@ pub fn row(
         (State::Done, _) => Tone::Ok,
         (State::LinkExpired | State::Failed, _) => Tone::Bad,
         (State::WaitingToRetry, _) | (State::Paused, Some(_)) => Tone::Warn,
-        (State::Queued | State::Paused, _) => Tone::Off,
+        (State::Paused, None) => Tone::Paused,
+        (State::Queued, _) => Tone::Off,
         _ => Tone::Busy,
     };
     let action = match state {
@@ -121,6 +120,12 @@ pub fn row(
         date: date.into(),
         status: status.into(),
         detail: detail.into(),
+        folder: if state == State::Done {
+            download.folder.display().to_string().into()
+        } else {
+            "".into()
+        },
+        dated: dated.into(),
         tone,
         // A finished row needs no bar behind it.
         progress: if state == State::Done {
@@ -147,6 +152,33 @@ pub fn is_link(text: &str) -> bool {
     let start = text.get(..8).unwrap_or(text).to_ascii_lowercase();
     (start.starts_with("http://") || start.starts_with("https://"))
         && !text.contains(char::is_whitespace)
+}
+
+/// A folder in about `limit` characters: its last names say the most.
+pub fn short_path(path: &Path, limit: usize) -> String {
+    let full = path.display().to_string();
+    if full.chars().count() <= limit {
+        return full;
+    }
+    let is_name = |part: &Component| matches!(part, Component::Normal(_));
+    let root: PathBuf = path
+        .components()
+        .take_while(|part| !is_name(part))
+        .collect();
+    let names: Vec<_> = path.components().filter(is_name).collect();
+    let shorter = (1..names.len()).map(|skipped| {
+        let mut short = root.join("…");
+        short.extend(&names[skipped..]);
+        short.display().to_string()
+    });
+    let mut last = full;
+    for short in shorter {
+        last = short;
+        if last.chars().count() <= limit {
+            break;
+        }
+    }
+    last
 }
 
 /// A size the way Windows writes it: 1 KB is 1024 bytes.
@@ -194,6 +226,26 @@ mod tests {
     use jiff::tz::TimeZone;
 
     use super::*;
+
+    #[test]
+    fn long_folders_keep_their_last_names() {
+        let folder = |names: &[&str]| names.iter().collect::<PathBuf>();
+        let long = folder(&["home", "someone", "Downloads", "music"]);
+        let whole = long.display().to_string();
+        assert_eq!(short_path(&long, whole.len()), whole);
+        for (limit, names) in [
+            (18, &["…", "Downloads", "music"] as &[_]),
+            (7, &["…", "music"]),
+            // The last name stays, even if it's too long.
+            (3, &["…", "music"]),
+        ] {
+            assert_eq!(
+                short_path(&long, limit),
+                folder(names).display().to_string()
+            );
+        }
+        assert_eq!(short_path(Path::new("downloads"), 3), "downloads");
+    }
 
     #[test]
     fn dates_are_as_short_as_possible() {

@@ -91,7 +91,8 @@ fn run(options: Options) -> Result<()> {
         Engine::open(Config::new(&data_dir))?
     };
     let (commands, receiver) = tokio::sync::mpsc::unbounded_channel();
-    ui::start(commands)?;
+    let settings = runtime.block_on(engine.settings())?;
+    ui::start(commands, settings)?;
     runtime.spawn(backend::run(engine, receiver, !options.no_notifications));
     let _lock = instance.serve();
     if !options.tray {

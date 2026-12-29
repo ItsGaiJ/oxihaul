@@ -12,8 +12,12 @@ export struct Row {
     date: string,
     // At the right of the name.
     status: string,
-    // Under the name, when chosen.
+    // Under the name, when chosen: progress and problems.
     detail: string,
+    // Where a finished file is.
+    folder: string,
+    // The full date.
+    dated: string,
     tone: Tone,
     // 0 to 1.
     progress: float,

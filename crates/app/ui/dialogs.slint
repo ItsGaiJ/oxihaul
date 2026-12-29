@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// The small windows that open on top of the main one.
+
+import { Theme, Tone } from "theme.slint";
+import { Button, Check, Field, FolderBox, Icons, TitleButton } from "controls.slint";
+
+// As large as its content, with a title line that moves it.
+component SmallWindow inherits Window {
+    out property <length> full-width: root.min-width;
+    out property <length> full-height: body.preferred-height;
+    callback accepted;
+
+    icon: @image-url("../assets/icon.png");
+    background: Theme.window;
+    no-frame: true;
+    min-width: 380px;
+    max-width: 380px;
+    min-height: body.preferred-height;
+    max-height: body.preferred-height;
+    default-font-family: Theme.font;
+    default-font-size: Theme.font-body;
+    default-font-weight: Theme.weight-body;
+
+    forward-focus: keys;
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.close();
+                return accept;
+            }
+            if event.text == Key.Return {
+                root.accepted();
+                return accept;
+            }
+            return reject;
+        }
+
+        body := VerticalLayout {
+            WindowMoveArea {
+                height: Theme.bar-height;
+                HorizontalLayout {
+                    padding-left: 12px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.title;
+                        color: Theme.text;
+                        font-weight: Theme.weight-strong;
+                        vertical-alignment: center;
+                    }
+
+                    TitleButton {
+                        icon: Icons.close;
+                        label: "Close";
+                        danger: true;
+                        clicked => {
+                            root.close();
+                        }
+                    }
+                }
+            }
+
+            VerticalLayout {
+                padding: 12px;
+                padding-top: 6px;
+                spacing: 10px;
+                @children
+            }
+        }
+    }
+
+    Rectangle {
+        border-width: 1px;
+        border-color: Theme.window-edge;
+    }
+}
+
+// A name on the left, and what it's about.
+component Line inherits HorizontalLayout {
+    in property <string> label;
+    spacing: 8px;
+    Text {
+        horizontal-stretch: 0;
+        width: 40px;
+        height: Theme.control-height;
+        text: root.label;
+        color: Theme.muted;
+        vertical-alignment: center;
+    }
+
+    @children
+}
+
+export component AddWindow inherits SmallWindow {
+    in-out property <string> link;
+    // What the server said about the link.
+    in property <string> name;
+    in property <string> size;
+    // Instead of a name: what's going on, or what went wrong.
+    in property <string> note;
+    in property <bool> failed;
+    in property <string> folder;
+    in property <bool> ready;
+    in-out property <bool> stop-asking;
+
+    out property <length> wanted-width: root.full-width;
+    out property <length> wanted-height: root.full-height;
+
+    callback link-edited;
+    callback download;
+    callback pick-folder;
+
+    title: "Add download";
+    forward-focus: field;
+    accepted => {
+        root.try-download();
+    }
+
+    public function take-focus() {
+        field.take-focus();
+    }
+
+    function try-download() {
+        if root.ready {
+            root.download();
+        }
+    }
+
+    Line {
+        label: "Link";
+        field := Field {
+            horizontal-stretch: 1;
+            text <=> root.link;
+            placeholder: "Paste a link";
+            edited => {
+                root.link-edited();
+            }
+            accepted => {
+                root.try-download();
+            }
+            cancelled => {
+                root.close();
+            }
+        }
+    }
+
+    Line {
+        label: "File";
+        // Always as high, so nothing moves when the answer arrives.
+        Rectangle {
+            horizontal-stretch: 1;
+            height: 32px;
+            if root.name != "": VerticalLayout {
+                padding-top: 4px;
+                alignment: start;
+                Text {
+                    text: root.name;
+                    color: Theme.text;
+                    font-weight: Theme.weight-strong;
+                    overflow: elide;
+                }
+
+                Text {
+                    text: root.size;
+                    color: Theme.muted;
+                    font-size: Theme.font-small;
+                }
+            }
+            if root.name == "": Text {
+                y: 4px;
+                width: parent.width;
+                height: parent.height - self.y;
+                text: root.note;
+                color: root.failed ? Theme.tone-color(Tone.bad) : Theme.muted;
+                wrap: word-wrap;
+                overflow: elide;
+            }
+        }
+    }
+
+    Line {
+        label: "Folder";
+        FolderBox {
+            horizontal-stretch: 1;
+            path: root.folder;
+            clicked => {
+                root.pick-folder();
+            }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 6px;
+        Check {
+            horizontal-stretch: 1;
+            text: "Don't ask next time";
+            checked: root.stop-asking;
+            toggled(on) => {
+                root.stop-asking = on;
+            }
+        }
+
+        Button {
+            text: "Cancel";
+            clicked => {
+                root.close();
+            }
+        }
+
+        Button {
+            text: "Download";
+            primary: true;
+            enabled: root.ready;
+            clicked => {
+                root.download();
+            }
+        }
+    }
+}
+
+export component SettingsWindow inherits SmallWindow {
+    in property <string> folder;
+    in property <bool> start-without-asking;
+    in property <bool> autostart-supported;
+    in property <bool> autostart;
+    out property <length> wanted-width: root.full-width;
+    out property <length> wanted-height: root.full-height;
+
+    callback pick-folder;
+    callback set-start-without-asking(bool);
+    callback set-autostart(bool);
+
+    title: "Settings";
+    accepted => {
+        root.close();
+    }
+
+    VerticalLayout {
+        spacing: 4px;
+        Text {
+            text: "Save new downloads in";
+            color: Theme.muted;
+        }
+
+        FolderBox {
+            path: root.folder;
+            clicked => {
+                root.pick-folder();
+            }
+        }
+    }
+
+    VerticalLayout {
+        Check {
+            text: "Start downloads without asking";
+            checked: root.start-without-asking;
+            toggled(on) => {
+                root.set-start-without-asking(on);
+            }
+        }
+        if root.autostart-supported: Check {
+            text: "Start Oxihaul at login";
+            checked: root.autostart;
+            toggled(on) => {
+                root.set-autostart(on);
+            }
+        }
+    }
+
+    HorizontalLayout {
+        alignment: end;
+        Button {
+            text: "Done";
+            primary: true;
+            clicked => {
+                root.close();
+            }
+        }
+    }
+}

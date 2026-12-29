@@ -5,10 +5,13 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use jiff::ZonedDateTime;
-use oxihaul_engine::{Download, Engine, Id, NewDownload, Problem, Progress, Running, State};
+use oxihaul_engine::{
+    Download, Engine, Id, NewDownload, Problem, Progress, Running, Settings, State,
+};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep};
@@ -27,7 +30,11 @@ pub enum Command {
     /// A window opened and needs updates.
     Opened,
     Closed,
-    Add(String),
+    /// Asks a server what is behind a link.
+    Look(String),
+    /// Downloads a link into a folder.
+    Add(String, PathBuf),
+    Save(Settings),
     Resume(Id),
     Restart(Id),
     Pause(Id),
@@ -129,11 +136,23 @@ impl Backend {
                 self.downloads = Vec::new();
                 self.shown = None;
             }
-            Command::Add(link) => {
+            Command::Look(link) => {
+                tokio::spawn(async move {
+                    let answer = engine.look(&link).await;
+                    let answer = answer.map_err(|error| sentence(&error));
+                    ui::run(move |ui| ui.show_preview(&link, answer));
+                });
+            }
+            // Not in its own task, so the last change always wins.
+            Command::Save(settings) => {
+                if let Err(error) = engine.save_settings(settings).await {
+                    let message = sentence(&error);
+                    ui::run(move |ui| ui.show_notice(&message));
+                }
+            }
+            Command::Add(link, folder) => {
                 let events = self.events.clone();
                 self.spawn(async move {
-                    let folder =
-                        oxihaul_platform::downloads_dir().map_err(|error| sentence(&error))?;
                     let id = engine
                         .add(NewDownload::new(link.trim(), folder))
                         .await
@@ -382,7 +401,8 @@ fn notification(progress: &Progress) -> Option<(String, String)> {
 /// Writes an error the way the window shows it.
 fn sentence(error: &dyn std::error::Error) -> String {
     let text = error.to_string();
-    let mut letters = text.chars();
+    // Some already are whole sentences.
+    let mut letters = text.trim_end_matches('.').chars();
     match letters.next() {
         Some(first) => format!("{}{}.", first.to_uppercase(), letters.as_str()),
         None => "Something went wrong.".into(),
@@ -423,5 +443,7 @@ mod tests {
     fn errors_become_sentences() {
         let error = oxihaul_engine::Error::BadLink;
         assert_eq!(sentence(&error), "Only http and https links work.");
+        let error = oxihaul_engine::Error::Refused("The server answered 404 Not Found.".into());
+        assert_eq!(sentence(&error), "The server answered 404 Not Found.");
     }
 }

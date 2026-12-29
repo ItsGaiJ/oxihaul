@@ -5,7 +5,8 @@
 
 import { Palette } from "std-widgets.slint";
 
-export enum Tone { off, busy, ok, warn, bad }
+// Waiting, downloading, finished, paused by the user, interrupted, failed.
+export enum Tone { off, busy, ok, paused, warn, bad }
 
 export global Theme {
     property <bool> dark: Palette.color-scheme == ColorScheme.dark;
@@ -20,7 +21,6 @@ export global Theme {
     out property <color> control-shadow: dark ? #00000040 : #3c230f1a;
     out property <color> hover: dark ? #fff5eb12 : #3c230f0d;
     out property <color> pressed: dark ? #fff5eb1f : #3c230f1a;
-    out property <color> selected: #f28c281f;
     // The close button under the pointer, as Windows draws it.
     out property <color> close-hover: #c42b1c;
     out property <color> on-close: #ffffff;
@@ -52,10 +52,23 @@ export global Theme {
     out property <int> weight-strong: 600;
 
     public pure function tone-color(tone: Tone) -> color {
-        return tone == Tone.ok ? (dark ? #5fd38a : #1a8546)
-            : tone == Tone.busy ? accent
+        return tone == Tone.ok ? (dark ? #5fd38a : #146c37)
+            : tone == Tone.busy ? (dark ? #ffa552 : #8f4308)
+            : tone == Tone.paused ? (dark ? #9dbdd1 : #3d6079)
             : tone == Tone.warn ? (dark ? #f2c94c : #7a4f00)
-            : tone == Tone.bad ? (dark ? #ff9485 : #a82a1c)
+            : tone == Tone.bad ? (dark ? #ff9485 : #9c2417)
             : muted;
+    }
+
+    // The colour behind a download. Brighter than its text, so that pale shades
+    // still differ from each other. Yellow and orange need other strengths to
+    // look as strong as the rest, and to keep the text on them readable.
+    public pure function tint(tone: Tone, strength: float) -> color {
+        return tone == Tone.ok ? #22a55a.with-alpha(strength)
+            : tone == Tone.busy ? #f28c28.with-alpha(strength * (dark ? 0.75 : 1))
+            : tone == Tone.paused ? #4f8fbd.with-alpha(strength)
+            : tone == Tone.warn ? #f2c200.with-alpha(strength * (dark ? 0.55 : 1.4))
+            : tone == Tone.bad ? #e0392b.with-alpha(strength * (dark ? 0.9 : 1))
+            : (dark ? #fff5eb : #3c230f).with-alpha(strength * 0.4);
     }
 }

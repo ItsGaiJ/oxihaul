@@ -2,16 +2,17 @@
 
 import { Theme, Tone } from "theme.slint";
 import { Action, LimitChoice, Row } from "types.slint";
-import { Button, Field, IconButton, Icons, Scroller, WindowButtons } from "controls.slint";
+import { Button, FolderLine, Icon, IconButton, Icons, Scroller, WindowButtons } from "controls.slint";
+import { AddWindow, SettingsWindow } from "dialogs.slint";
 import { Tray } from "tray.slint";
 // Inter, under the SIL Open Font License (fonts/OFL.txt).
 import "../fonts/Inter-Medium.ttf";
 import "../fonts/Inter-SemiBold.ttf";
 
-export { Tray, Action, LimitChoice, Row, Tone }
+export { AddWindow, SettingsWindow, Tray, Action, LimitChoice, Row, Tone }
 
-// The line that opens under the buttons, instead of a dialog.
-export enum Bar { none, add, remove, restart, delete-file, notice }
+// The question under the buttons.
+export enum Bar { none, remove, restart, delete-file }
 
 component DownloadRow inherits Rectangle {
     in property <Row> entry;
@@ -20,10 +21,18 @@ component DownloadRow inherits Rectangle {
     callback double-clicked;
     // The right mouse button, with its place in the window.
     callback menu-asked(length, length);
+    callback folder-clicked;
+
+    // The chosen row's texts take on its colour: others clash with the shade.
+    property <color> own: Theme.tone-color(entry.tone);
+    property <color> quiet: root.chosen ? root.own.mix(Theme.text, 50%) : Theme.muted;
 
     height: Theme.row-height + (root.chosen ? detail.preferred-height + 4px : 0px);
     border-radius: Theme.radius-row;
-    background: root.chosen ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+    // Each state has its colour, and the chosen row a deeper shade of it.
+    background: Theme.tint(entry.tone, root.chosen ? 0.2 : touch.has-hover ? 0.16 : entry.tone == Tone.off ? 0 : 0.10);
+    border-width: root.chosen ? 1px : 0px;
+    border-color: Theme.tint(entry.tone, 0.55);
     clip: true;
     accessible-role: list-item;
     accessible-label: "\{entry.name}, \{entry.status}, \{entry.date}";
@@ -36,7 +45,7 @@ component DownloadRow inherits Rectangle {
     Rectangle {
         x: 0;
         width: parent.width * Math.clamp(entry.progress, 0, 1);
-        background: Theme.tone-color(entry.tone).with-alpha(0.16);
+        background: Theme.tint(entry.tone, 0.16);
     }
 
     touch := TouchArea {
@@ -72,7 +81,7 @@ component DownloadRow inherits Rectangle {
         if entry.date != "": Text {
             horizontal-stretch: 0;
             text: entry.date;
-            color: Theme.muted;
+            color: root.quiet;
             font-size: Theme.font-small;
             vertical-alignment: center;
         }
@@ -89,15 +98,45 @@ component DownloadRow inherits Rectangle {
         }
     }
 
-    detail := Text {
+    detail := VerticalLayout {
         visible: root.chosen;
         x: 6px;
         y: Theme.row-height - 2px;
         width: parent.width - 12px;
-        text: entry.detail;
-        color: Theme.muted;
-        font-size: Theme.font-small;
-        wrap: word-wrap;
+        // Otherwise it would stretch, and push the date out of the row.
+        height: self.preferred-height;
+        if entry.detail != "": Text {
+            text: entry.detail;
+            color: root.quiet;
+            font-size: Theme.font-small;
+            wrap: word-wrap;
+        }
+        if entry.folder != "": FolderLine {
+            path: entry.folder;
+            tone: root.own;
+            clicked => {
+                root.folder-clicked();
+            }
+            menu-asked(x, y) => {
+                root.menu-asked(x, y);
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 4px;
+            Icon {
+                icon: Icons.clock;
+                color: root.quiet;
+            }
+
+            Text {
+                horizontal-stretch: 1;
+                text: entry.dated;
+                color: root.quiet;
+                font-size: Theme.font-small;
+                vertical-alignment: center;
+            }
+        }
     }
 }
 
@@ -107,14 +146,14 @@ export component MainWindow inherits Window {
     in property <Row> current;
     in property <bool> loaded;
     in property <string> total-speed;
-    in property <string> notice;
-    in property <bool> autostart-supported;
-    in property <bool> autostart;
+    // An error, on its own line so it never replaces a question.
+    in-out property <string> notice;
     in property <[LimitChoice]> limits;
     in-out property <Bar> bar;
 
     callback choose(int);
-    callback add(string);
+    callback add-link;
+    callback open-settings;
     callback pause(int);
     callback resume(int);
     callback restart(int);
@@ -126,9 +165,7 @@ export component MainWindow inherits Window {
     callback pause-all;
     callback resume-all;
     callback set-limit(int);
-    callback set-autostart(bool);
     callback quit;
-    pure callback is-link(string) -> bool;
 
     property <bool> has-current: root.current.id != 0;
 
@@ -146,27 +183,10 @@ export component MainWindow inherits Window {
     default-font-size: Theme.font-body;
     default-font-weight: Theme.weight-body;
 
-    // Opens the line for a new link, filled in from the clipboard.
-    public function open-add() {
-        root.bar = Bar.add;
-        link.text = "";
-        link.paste();
-        if !root.is-link(link.text) {
-            link.text = "";
-        }
-        link.take-focus();
-    }
-
     function close-bar() {
         root.bar = Bar.none;
+        root.notice = "";
         keys.focus();
-    }
-
-    function add-link() {
-        if link.text != "" {
-            root.add(link.text);
-            root.close-bar();
-        }
     }
 
     function toggle() {
@@ -185,6 +205,13 @@ export component MainWindow inherits Window {
         clipboard.select-all();
         clipboard.copy();
         clipboard.text = "";
+    }
+
+    // The text on the clipboard.
+    public function pasted() -> string {
+        clipboard.text = "";
+        clipboard.paste();
+        return clipboard.text;
     }
 
     function ask-remove() {
@@ -273,7 +300,11 @@ export component MainWindow inherits Window {
     keys := FocusScope {
         key-pressed(event) => {
             if event.modifiers.control && (event.text == "v" || event.text == "n") {
-                root.open-add();
+                root.add-link();
+                return accept;
+            }
+            if event.text == Key.Escape {
+                root.close-bar();
                 return accept;
             }
             if event.text == Key.Delete {
@@ -282,10 +313,6 @@ export component MainWindow inherits Window {
             }
             if event.text == " " {
                 root.toggle();
-                return accept;
-            }
-            if event.text == Key.Escape {
-                root.close-bar();
                 return accept;
             }
             return reject;
@@ -321,7 +348,7 @@ export component MainWindow inherits Window {
                             icon: Icons.plus;
                             label: "Add link";
                             clicked => {
-                                root.open-add();
+                                root.add-link();
                             }
                         }
 
@@ -391,19 +418,10 @@ export component MainWindow inherits Window {
 
                                     MenuSeparator { }
 
-                                    if root.autostart-supported && root.autostart: MenuItem {
-                                        title: "Start at login";
-                                        checkable: true;
-                                        checked: true;
+                                    MenuItem {
+                                        title: "Settings…";
                                         activated => {
-                                            root.set-autostart(false);
-                                        }
-                                    }
-                                    if root.autostart-supported && !root.autostart: MenuItem {
-                                        title: "Start at login";
-                                        checkable: true;
-                                        activated => {
-                                            root.set-autostart(true);
+                                            root.open-settings();
                                         }
                                     }
 
@@ -439,31 +457,7 @@ export component MainWindow inherits Window {
                 padding-top: 0px;
                 spacing: Theme.gap;
 
-                HorizontalLayout {
-                    visible: root.bar == Bar.add;
-                    height: root.bar == Bar.add ? Theme.control-height : 0px;
-                    spacing: Theme.gap;
-                    link := Field {
-                        horizontal-stretch: 1;
-                        placeholder: "Paste a link";
-                        accepted => {
-                            root.add-link();
-                        }
-                        cancelled => {
-                            root.close-bar();
-                        }
-                    }
-
-                    Button {
-                        text: "Add";
-                        primary: true;
-                        clicked => {
-                            root.add-link();
-                        }
-                    }
-                }
-
-                if root.bar == Bar.remove || root.bar == Bar.restart || root.bar == Bar.delete-file: HorizontalLayout {
+                if root.bar != Bar.none: HorizontalLayout {
                     spacing: Theme.gap;
                     Text {
                         horizontal-stretch: 1;
@@ -496,7 +490,7 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                if root.bar == Bar.notice: HorizontalLayout {
+                if root.notice != "": HorizontalLayout {
                     spacing: Theme.gap;
                     Text {
                         horizontal-stretch: 1;
@@ -512,7 +506,7 @@ export component MainWindow inherits Window {
                             icon: Icons.close;
                             label: "Close";
                             clicked => {
-                                root.close-bar();
+                                root.notice = "";
                             }
                         }
                     }
@@ -554,6 +548,9 @@ export component MainWindow inherits Window {
                                     } else {
                                         root.open-file(entry.id);
                                     }
+                                }
+                                folder-clicked => {
+                                    root.open-folder(entry.id);
                                 }
                                 menu-asked(x, y) => {
                                     root.choose(entry.id);

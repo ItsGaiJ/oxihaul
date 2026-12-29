@@ -12,13 +12,16 @@ export global Icons {
     out property <string> play: "M5 3.5l7 4.5l-7 4.5z";
     out property <string> remove: "M3 4.5h10 M6.5 4.5v-2h3v2 M4.5 4.5v9h7v-9 M6.5 7v4 M9.5 7v4";
     out property <string> more: "M3.5 7.5h1v1h-1z M7.5 7.5h1v1h-1z M11.5 7.5h1v1h-1z";
+    out property <string> folder: "M2.5 4.5h4l1.5 1.5h5.5v6.5h-11z";
+    out property <string> clock: "M8 2.5a5.5 5.5 0 1 1 0 11a5.5 5.5 0 1 1 0-11z M8 5v3.5h2.5";
+    out property <string> check: "M4 8.5l2.5 2.5l5.5-6";
     out property <string> close: "M4 4l8 8 M12 4l-8 8";
     out property <string> minimize: "M3 8.5h10";
     out property <string> maximize: "M3.5 3.5h9v9h-9z";
     out property <string> restore: "M3.5 5.5h7v7h-7z M5.5 5.5v-2h7v7h-2";
 }
 
-component Icon inherits Path {
+export component Icon inherits Path {
     in property <string> icon;
     in property <color> color: Theme.text-2;
     width: 16px;
@@ -34,10 +37,12 @@ component Icon inherits Path {
 export component Button inherits Rectangle {
     in property <string> text;
     in property <bool> primary;
+    in property <bool> enabled: true;
     callback clicked;
 
     height: Theme.control-height;
     min-width: label.preferred-width + 18px;
+    opacity: enabled ? 1 : 0.4;
     border-radius: Theme.radius;
     border-width: 1px;
     border-color: primary ? Theme.accent-edge : Theme.border-control;
@@ -49,8 +54,11 @@ export component Button inherits Rectangle {
         : (touch.pressed ? Theme.control-pressed : touch.has-hover ? Theme.control-hover : Theme.control);
     accessible-role: button;
     accessible-label: text;
+    accessible-enabled: enabled;
     accessible-action-default => {
-        clicked();
+        if enabled {
+            clicked();
+        }
     }
 
     if root.primary: Rectangle {
@@ -71,6 +79,7 @@ export component Button inherits Rectangle {
     }
 
     touch := TouchArea {
+        enabled: root.enabled;
         mouse-cursor: pointer;
         clicked => {
             root.clicked();
@@ -111,7 +120,147 @@ export component IconButton inherits Rectangle {
     }
 }
 
-component CaptionButton inherits Rectangle {
+// A folder that opens with a click. The whole path is always shown.
+export component FolderLine inherits Rectangle {
+    in property <string> path;
+    in property <color> tone: Theme.accent;
+    callback clicked;
+    // The right mouse button, with its place in the window.
+    callback menu-asked(length, length);
+
+    height: Math.max(16px, label.preferred-height);
+    accessible-role: button;
+    accessible-label: root.path;
+    accessible-action-default => {
+        clicked();
+    }
+
+    // Placed by hand: a layout measures wrapped text before it knows its width.
+    Icon {
+        x: 0;
+        y: 0;
+        icon: Icons.folder;
+        color: root.tone;
+    }
+
+    label := Text {
+        x: 20px;
+        y: Math.max(0px, (16px - self.preferred-height) / 2);
+        width: root.width - self.x;
+        height: self.preferred-height;
+        text: root.path;
+        color: touch.has-hover ? Theme.text : root.tone;
+        font-size: Theme.font-small;
+        wrap: char-wrap;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+        pointer-event(event) => {
+            if event.button == PointerEventButton.right && event.kind == PointerEventKind.up {
+                root.menu-asked(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
+    }
+}
+
+// The chosen folder, and a button that changes it.
+export component FolderBox inherits HorizontalLayout {
+    in property <string> path;
+    callback clicked;
+
+    spacing: 6px;
+    Rectangle {
+        horizontal-stretch: 1;
+        height: Theme.control-height;
+        border-radius: Theme.radius;
+        border-width: 1px;
+        border-color: Theme.border-control;
+        background: Theme.card;
+        clip: true;
+        Icon {
+            x: 6px;
+            icon: Icons.folder;
+            color: Theme.accent;
+        }
+
+        Text {
+            x: 26px;
+            width: parent.width - self.x - 8px;
+            height: parent.height;
+            text: root.path;
+            color: Theme.text;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    Button {
+        text: "Change…";
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+export component Check inherits Rectangle {
+    in property <string> text;
+    // Whoever uses it changes this when asked to.
+    in property <bool> checked;
+    callback toggled(bool);
+
+    height: Theme.control-height;
+    accessible-role: checkbox;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => {
+        root.toggle();
+    }
+
+    function toggle() {
+        root.toggled(!root.checked);
+    }
+
+    HorizontalLayout {
+        spacing: 6px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 16px;
+                height: 16px;
+                border-radius: 4px;
+                border-width: 1px;
+                border-color: root.checked ? Theme.accent : Theme.muted;
+                background: root.checked ? Theme.accent : touch.has-hover ? Theme.hover : transparent;
+                if root.checked: Icon {
+                    icon: Icons.check;
+                    color: Theme.on-accent;
+                }
+            }
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            text: root.text;
+            color: Theme.text;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.toggle();
+        }
+    }
+}
+
+export component TitleButton inherits Rectangle {
     in property <string> icon;
     in property <string> label;
     in property <bool> danger;
@@ -144,7 +293,7 @@ export component WindowButtons inherits HorizontalLayout {
     callback maximize;
     callback close;
 
-    CaptionButton {
+    TitleButton {
         icon: Icons.minimize;
         label: "Minimize";
         clicked => {
@@ -152,7 +301,7 @@ export component WindowButtons inherits HorizontalLayout {
         }
     }
 
-    CaptionButton {
+    TitleButton {
         icon: root.maximized ? Icons.restore : Icons.maximize;
         label: root.maximized ? "Restore" : "Maximize";
         clicked => {
@@ -160,7 +309,7 @@ export component WindowButtons inherits HorizontalLayout {
         }
     }
 
-    CaptionButton {
+    TitleButton {
         icon: Icons.close;
         label: "Close";
         danger: true;
@@ -174,9 +323,11 @@ export component WindowButtons inherits HorizontalLayout {
 export component Field inherits Rectangle {
     in-out property <string> text <=> input.text;
     in property <string> placeholder;
+    callback edited;
     callback accepted;
     callback cancelled;
 
+    forward-focus: input;
     height: Theme.control-height;
     border-radius: Theme.radius;
     border-width: 1px;
@@ -184,9 +335,6 @@ export component Field inherits Rectangle {
     background: Theme.card;
     clip: true;
 
-    public function paste() {
-        input.paste();
-    }
     public function take-focus() {
         input.focus();
         input.select-all();
@@ -212,6 +360,9 @@ export component Field inherits Rectangle {
         single-line: true;
         vertical-alignment: center;
         accessible-label: root.placeholder;
+        edited => {
+            root.edited();
+        }
         accepted => {
             root.accepted();
         }
