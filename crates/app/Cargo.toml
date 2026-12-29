@@ -20,6 +20,7 @@ jiff.workspace = true
 oxihaul-engine.workspace = true
 oxihaul-platform.workspace = true
 oxihaul-protocol.workspace = true
+serde_json.workspace = true
 slint.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 tracing.workspace = true

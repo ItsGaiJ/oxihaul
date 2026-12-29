@@ -7,9 +7,11 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use oxihaul_platform::Listener;
-use oxihaul_protocol::{Answer, Request, read, write};
+use oxihaul_platform::{Listener, Stream};
+use oxihaul_protocol::{Answer, BrowserDownload, Request, VERSION, read, write};
+use tokio::sync::mpsc::UnboundedSender;
 
+use crate::backend::Command;
 use crate::{Result, ui};
 
 /// Longest wait for one answer.
@@ -30,7 +32,7 @@ pub fn claim(data_dir: &Path, show: bool) -> Result<Option<Instance>> {
     loop {
         // The system releases this lock however the app ends.
         if let Some(lock) = try_lock(data_dir)? {
-            let listener = oxihaul_platform::listen(data_dir)?;
+            let listener = listen(data_dir)?;
             return Ok(Some(Instance { lock, listener }));
         }
         if !show {
@@ -40,12 +42,24 @@ pub fn claim(data_dir: &Path, show: bool) -> Result<Option<Instance>> {
             Ok(Answer::Done) => return Ok(None),
             Ok(Answer::Failed { message }) => return Err(message.into()),
             // It is just starting or ending.
-            Ok(Answer::Quitting) | Err(_) if Instant::now() < give_up => {
+            Ok(Answer::Quitting | Answer::Hello { .. }) | Err(_) if Instant::now() < give_up => {
                 thread::sleep(Duration::from_millis(100));
             }
-            Ok(Answer::Quitting) | Err(_) => {
+            Ok(Answer::Quitting | Answer::Hello { .. }) | Err(_) => {
                 return Err("Oxihaul is already running, but it doesn't answer.".into());
             }
+        }
+    }
+}
+
+/// Opens the channel. The system can keep the one of an app that just ended for
+/// a moment longer than its lock.
+fn listen(data_dir: &Path) -> io::Result<Listener> {
+    let give_up = Instant::now() + Duration::from_secs(3);
+    loop {
+        match oxihaul_platform::listen(data_dir) {
+            Err(_) if Instant::now() < give_up => thread::sleep(Duration::from_millis(20)),
+            result => return result,
         }
     }
 }
@@ -95,18 +109,19 @@ fn ask(data_dir: &Path, request: Request) -> io::Result<Answer> {
 impl Instance {
     /// Answers requests in the background. The app stays the only one until the
     /// returned lock is dropped.
-    pub fn serve(self) -> File {
+    pub fn serve(self, commands: UnboundedSender<Command>) -> File {
         thread::spawn(move || {
             loop {
                 match self.listener.accept() {
                     // Each in its own thread, so a silent program blocks nobody.
-                    Ok(mut stream) => drop(thread::spawn(move || {
-                        let answered = read(&mut stream)
-                            .and_then(|request| write(&mut stream, &answer(request)));
-                        if let Err(error) = answered {
-                            tracing::debug!("a request failed: {error}");
-                        }
-                    })),
+                    Ok(stream) => {
+                        let commands = commands.clone();
+                        thread::spawn(move || {
+                            if let Err(error) = serve_one(stream, &commands) {
+                                tracing::debug!("a request failed: {error}");
+                            }
+                        });
+                    }
                     Err(error) => {
                         tracing::warn!("the local channel failed: {error}");
                         thread::sleep(Duration::from_secs(1));
@@ -116,6 +131,41 @@ impl Instance {
         });
         self.lock
     }
+}
+
+fn serve_one(mut stream: Stream, commands: &UnboundedSender<Command>) -> io::Result<()> {
+    let answer = match read(&mut stream)? {
+        // Neither needs the interface, so a busy window doesn't delay them.
+        Request::Hello => Answer::Hello { version: VERSION },
+        Request::AddDownload(download) => return catch(stream, download, commands),
+        request => answer(request),
+    };
+    write(&mut stream, &answer)
+}
+
+/// Takes a download over from the browser.
+fn catch(
+    mut stream: Stream,
+    download: BrowserDownload,
+    commands: &UnboundedSender<Command>,
+) -> io::Result<()> {
+    let (reply, caught) = mpsc::channel();
+    let _ = commands.send(Command::Catch(download, reply));
+    let (answer, id) = match caught.recv() {
+        Ok(Ok(id)) => (Answer::Done, Some(id)),
+        Ok(Err(message)) => (Answer::Failed { message }, None),
+        Err(_) => (Answer::Quitting, None),
+    };
+    let written = write(&mut stream, &answer);
+    if let Some(id) = id {
+        // If nobody hears the answer, the browser gave up waiting and downloads
+        // the file itself.
+        let _ = commands.send(match written {
+            Ok(()) => Command::Keep(id),
+            Err(_) => Command::GiveBack(id),
+        });
+    }
+    written
 }
 
 fn answer(request: Request) -> Answer {

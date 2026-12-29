@@ -9,3 +9,11 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+oxihaul-platform.workspace = true
+oxihaul-protocol.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true

@@ -159,6 +159,12 @@ impl Ui {
                 self.quit();
                 return Answer::Quitting;
             }
+            // Answered without the interface.
+            Request::Hello | Request::AddDownload(_) => {
+                return Answer::Failed {
+                    message: "This isn't for the window.".into(),
+                };
+            }
         }
         Answer::Done
     }

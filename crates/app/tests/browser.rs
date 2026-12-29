@@ -1,0 +1,275 @@
+//! Hands downloads to the real app the way the Firefox extension does.
+//!
+//! These tests need a screen. On a Linux server, run them with `xvfb-run`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use oxihaul_engine::{Config, Engine, Settings, State};
+use oxihaul_platform::{PretendBrowser, Stream};
+use oxihaul_protocol::{Answer, BrowserDownload, Request, VERSION, read, write};
+use oxihaul_test_server::{Behaviour, TestServer};
+use tempfile::TempDir;
+
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// Folders for one app. The app ends with them.
+struct Setup {
+    server: TestServer,
+    engine: Engine,
+    /// Last, because the database must be closed before it can be deleted.
+    dir: TempDir,
+}
+
+impl Setup {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(Config::new(dir.path().join("data"))).unwrap();
+        let settings = Settings {
+            folder: Some(dir.path().join("files")),
+            ..Settings::default()
+        };
+        engine.save_settings(settings).await.unwrap();
+        Self {
+            dir,
+            server: TestServer::start().await,
+            engine,
+        }
+    }
+
+    /// Starts the app with only its tray icon.
+    async fn with_app() -> Self {
+        let test = Self::new().await;
+        let mut app = Command::new(env!("CARGO_BIN_EXE_oxihaul"))
+            .args(["--tray", "--no-notifications", "--data-dir"])
+            .arg(test.data_dir())
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        // It ends when the test asks it to.
+        std::thread::spawn(move || app.wait());
+        let give_up = Instant::now() + PATIENCE;
+        while oxihaul_platform::connect(&test.data_dir()).is_err() {
+            assert!(Instant::now() < give_up, "the app didn't start");
+            sleep(Duration::from_millis(20));
+        }
+        test
+    }
+
+    fn data_dir(&self) -> PathBuf {
+        self.dir.path().join("data")
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.dir.path().join("files").join(name)
+    }
+
+    fn send(&self, request: &Request) -> Stream {
+        let mut app = oxihaul_platform::connect(&self.data_dir()).unwrap();
+        write(&mut app, request).unwrap();
+        app
+    }
+
+    fn ask(&self, request: &Request) -> Answer {
+        read(&mut self.send(request)).unwrap()
+    }
+
+    async fn is_empty(&self) -> bool {
+        self.engine.list().await.unwrap().is_empty()
+    }
+
+    async fn wait_until_empty(&self) {
+        let give_up = Instant::now() + PATIENCE;
+        while !self.is_empty().await {
+            assert!(Instant::now() < give_up, "a download is left");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn wait_until_done(&self) {
+        let give_up = Instant::now() + PATIENCE;
+        loop {
+            let downloads = self.engine.list().await.unwrap();
+            if downloads.iter().any(|one| one.state == State::Done) {
+                return;
+            }
+            assert!(Instant::now() < give_up, "{downloads:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+impl Drop for Setup {
+    fn drop(&mut self) {
+        // Ends the app, also after a failed test.
+        if let Ok(mut app) = oxihaul_platform::connect(&self.data_dir()) {
+            let _ = write(&mut app, &Request::Quit);
+            let _ = read::<Answer>(&mut app);
+            // It holds this lock until its very end.
+            if let Ok(lock) = fs::File::open(self.data_dir().join("app.lock")) {
+                let give_up = Instant::now() + Duration::from_secs(20);
+                while lock.try_lock().is_err() && Instant::now() < give_up {
+                    sleep(Duration::from_millis(20));
+                }
+            }
+        }
+    }
+}
+
+fn download(url: String, size: Option<u64>) -> Request {
+    Request::AddDownload(BrowserDownload {
+        url,
+        page_url: Some("http://a.test/page".into()),
+        cookies: Some("a=1; b=é".into()),
+        user_agent: Some("Firefox/162.0".into()),
+        file_name: None,
+        size,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn takes_what_works_and_leaves_the_rest() {
+    let test = Setup::with_app().await;
+    assert_eq!(
+        test.ask(&Request::Hello),
+        Answer::Hello { version: VERSION }
+    );
+    let refused = |answer: Answer| matches!(answer, Answer::Failed { .. });
+
+    let gone = Behaviour {
+        expired: Some(403),
+        ..Behaviour::new(1000)
+    };
+    let link = test.server.add("/gone", gone);
+    assert!(refused(test.ask(&download(link, Some(1000)))), "gone");
+
+    let busy = Behaviour {
+        busy_left: 1,
+        ..Behaviour::new(1000)
+    };
+    let link = test.server.add("/busy", busy);
+    assert!(refused(test.ask(&download(link, None))), "busy");
+
+    // As when a login page comes instead of the file.
+    let link = test.server.add("/other", Behaviour::page("Log in"));
+    assert!(refused(test.ask(&download(link, Some(1000)))), "other size");
+
+    for link in ["file:///etc/passwd", "ftp://a.test/b", "nonsense"] {
+        assert!(refused(test.ask(&download(link.into(), None))), "{link}");
+    }
+    let mut bad = download(test.server.url("/other"), None);
+    if let Request::AddDownload(download) = &mut bad {
+        download.cookies = Some("a=1\r\nx: y".into());
+    }
+    assert!(refused(test.ask(&bad)), "two headers in one");
+    assert!(test.is_empty().await, "nothing is left of them");
+    let files = fs::read_dir(test.file("")).map_or(0, Iterator::count);
+    assert_eq!(files, 0);
+
+    // The page chooses the name, but not the folder.
+    let file = Behaviour::new(3_000_000);
+    let link = test.server.add("/a.bin", file.clone());
+    let mut request = download(link, Some(file.size));
+    if let Request::AddDownload(download) = &mut request {
+        download.file_name = Some("../../a.bin".into());
+    }
+    assert_eq!(test.ask(&request), Answer::Done);
+    test.wait_until_done().await;
+    assert!(fs::read(test.file("a.bin")).unwrap() == file.read(0, 3_000_000));
+    for request in test.server.stats("/a.bin").requests {
+        assert_eq!(request.headers["cookie"], "a=1; b=é");
+        assert_eq!(request.headers["referer"], "http://a.test/page");
+        assert_eq!(request.headers["user-agent"], "Firefox/162.0");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_hangs_leaves_the_file_to_the_browser() {
+    let test = Setup::with_app().await;
+    let silent = Behaviour {
+        silent: true,
+        ..Behaviour::new(1000)
+    };
+    let link = test.server.add("/silent", silent);
+    let start = Instant::now();
+    let answer = test.ask(&download(link, None));
+    assert!(matches!(answer, Answer::Failed { .. }), "{answer:?}");
+    // The extension waits 12 seconds.
+    assert!(start.elapsed() < Duration::from_secs(11));
+    assert!(test.is_empty().await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_browser_that_gives_up_gets_its_download_back() {
+    let test = Setup::with_app().await;
+    let slow = Behaviour {
+        speed: Some(100_000),
+        ..Behaviour::new(5_000_000)
+    };
+    let link = test.server.add("/slow", slow);
+    // Hang up before the answer.
+    drop(test.send(&download(link, None)));
+    let give_up = Instant::now() + PATIENCE;
+    while test.server.stats("/slow").requests.is_empty() {
+        assert!(Instant::now() < give_up, "the app never tried");
+        sleep(Duration::from_millis(10));
+    }
+    test.wait_until_empty().await;
+    assert_eq!(fs::read_dir(test.file("")).unwrap().count(), 0);
+}
+
+/// The bridge with its pipes, as Firefox starts it.
+struct Bridge(Child, ChildStdin, ChildStdout);
+
+fn bridge(test: &Setup, browser: &PretendBrowser) -> Bridge {
+    let program = Path::new(env!("CARGO_BIN_EXE_oxihaul"));
+    let name = program.file_name().unwrap().to_str().unwrap();
+    let program = program.with_file_name(name.replace("oxihaul", "oxihaul-bridge"));
+    assert!(program.exists(), "run `cargo build --workspace` first");
+    let mut child = Command::new(program)
+        .env("OXIHAUL_DATA_DIR", test.data_dir())
+        .env("OXIHAUL_NO_NOTIFICATIONS", "true")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    browser.adopt(&child).unwrap();
+    let (input, output) = (child.stdin.take(), child.stdout.take());
+    Bridge(child, input.unwrap(), output.unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_bridge_starts_an_app_that_outlives_the_browser() {
+    let test = Setup::new().await;
+    let file = Behaviour::new(100_000);
+    let link = test.server.add("/a.bin", file.clone());
+    let start = Instant::now();
+    let browser = PretendBrowser::new().unwrap();
+    let Bridge(mut child, mut input, mut output) = bridge(&test, &browser);
+    write(&mut input, &Request::Hello).unwrap();
+    let hello = Answer::Hello { version: VERSION };
+    assert_eq!(read::<Answer>(&mut output).unwrap(), hello);
+    println!("the app answered after {:?}", start.elapsed());
+    write(&mut input, &download(link.clone(), None)).unwrap();
+    assert_eq!(read::<Answer>(&mut output).unwrap(), Answer::Done);
+    // The browser closes, and takes the bridge with it.
+    drop(browser);
+    child.wait().unwrap();
+    test.wait_until_done().await;
+    assert!(fs::read(test.file("a.bin")).unwrap() == file.read(0, 100_000));
+
+    // With the app running, one more is quick.
+    let browser = PretendBrowser::new().unwrap();
+    let start = Instant::now();
+    let Bridge(mut child, mut input, mut output) = bridge(&test, &browser);
+    write(&mut input, &Request::Hello).unwrap();
+    assert_eq!(read::<Answer>(&mut output).unwrap(), hello);
+    write(&mut input, &download(link, None)).unwrap();
+    assert_eq!(read::<Answer>(&mut output).unwrap(), Answer::Done);
+    println!("a second download took {:?}", start.elapsed());
+    drop(input);
+    child.wait().unwrap();
+}

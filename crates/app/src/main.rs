@@ -7,6 +7,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod backend;
+mod browser;
 mod instance;
 mod ui;
 mod view;
@@ -32,11 +33,12 @@ struct Options {
     /// Pause all downloads and end the running app
     #[arg(long, conflicts_with = "tray")]
     quit: bool,
-    /// Folder for the database, instead of the usual one
+    /// Folder for the database, instead of the usual one. Firefox keeps using
+    /// the app with the usual one
     #[arg(long, env = "OXIHAUL_DATA_DIR", value_name = "FOLDER")]
     data_dir: Option<PathBuf>,
     /// Never show notifications
-    #[arg(long)]
+    #[arg(long, env = "OXIHAUL_NO_NOTIFICATIONS")]
     no_notifications: bool,
 }
 
@@ -61,9 +63,9 @@ fn main() -> ExitCode {
 }
 
 fn run(options: Options) -> Result<()> {
-    let data_dir = match options.data_dir {
-        Some(folder) => folder,
-        None => oxihaul_platform::data_dir()?,
+    let (data_dir, usual) = match options.data_dir {
+        Some(folder) => (folder, false),
+        None => (oxihaul_platform::data_dir()?, true),
     };
     fs::create_dir_all(&data_dir)?;
     if options.quit {
@@ -76,6 +78,10 @@ fn run(options: Options) -> Result<()> {
         && let Err(error) = set_up_notifications(&data_dir)
     {
         tracing::info!("no notifications: {error}");
+    }
+    // At every start, in case the app has moved.
+    if usual && let Err(error) = browser::register(&data_dir) {
+        tracing::warn!("Firefox can't reach Oxihaul: {error}");
     }
 
     slint::BackendSelector::new()
@@ -92,9 +98,9 @@ fn run(options: Options) -> Result<()> {
     };
     let (commands, receiver) = tokio::sync::mpsc::unbounded_channel();
     let settings = runtime.block_on(engine.settings())?;
-    ui::start(commands, settings)?;
+    ui::start(commands.clone(), settings)?;
     runtime.spawn(backend::run(engine, receiver, !options.no_notifications));
-    let _lock = instance.serve();
+    let _lock = instance.serve(commands);
     if !options.tray {
         ui::open()?;
     }

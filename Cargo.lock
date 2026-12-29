@@ -3745,6 +3745,7 @@ dependencies = [
  "oxihaul-platform",
  "oxihaul-protocol",
  "oxihaul-test-server",
+ "serde_json",
  "slint",
  "slint-build",
  "tempfile",
@@ -3757,6 +3758,12 @@ dependencies = [
 [[package]]
 name = "oxihaul-bridge"
 version = "0.1.0"
+dependencies = [
+ "oxihaul-platform",
+ "oxihaul-protocol",
+ "serde_json",
+ "tempfile",
+]
 
 [[package]]
 name = "oxihaul-cli"

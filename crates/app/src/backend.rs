@@ -6,21 +6,26 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use jiff::ZonedDateTime;
 use oxihaul_engine::{
-    Download, Engine, Id, NewDownload, Problem, Progress, Running, Settings, State,
+    Cookies, Download, Engine, Id, NewDownload, Problem, Progress, Running, Settings, State,
 };
+use oxihaul_protocol::BrowserDownload;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, timeout};
 
 use crate::ui::{self, Row};
 use crate::view;
 
 /// How often the window is updated while something downloads here.
 const FAST: Duration = Duration::from_millis(250);
+/// Longest wait for a server before a download goes back to the browser. The
+/// extension waits a little longer.
+const CATCHING: Duration = Duration::from_secs(8);
 /// How often the database is read again, for changes by the command line.
 const SLOW: Duration = Duration::from_secs(1);
 
@@ -34,6 +39,13 @@ pub enum Command {
     Look(String),
     /// Downloads a link into a folder.
     Add(String, PathBuf),
+    /// Takes over a download from the browser, if the server agrees. The answer
+    /// must be followed by one of the next two.
+    Catch(BrowserDownload, mpsc::Sender<Result<Id, String>>),
+    /// The browser knows that its download is here now.
+    Keep(Id),
+    /// The browser went on without waiting for the answer.
+    GiveBack(Id),
     Save(Settings),
     Resume(Id),
     Restart(Id),
@@ -54,6 +66,8 @@ pub enum Command {
 /// What happened in one of the backend's own tasks.
 enum Event {
     Added(Id),
+    /// A download from the browser works, and this is where to say so.
+    Caught(Running, mpsc::Sender<Result<Id, String>>),
     Started(Running),
     Ended(Id, Progress),
     /// Something changed in the database.
@@ -67,6 +81,8 @@ struct Backend {
     notifications: bool,
     window_open: bool,
     running: HashMap<Id, Followed>,
+    /// Works, but the browser doesn't know yet that it can stop.
+    caught: HashMap<Id, Running>,
     downloads: Vec<Download>,
     /// When `downloads` was read. `None` if it must be read again.
     read_at: Option<Instant>,
@@ -90,6 +106,7 @@ pub async fn run(engine: Engine, mut commands: UnboundedReceiver<Command>, notif
         notifications,
         window_open: false,
         running: HashMap::new(),
+        caught: HashMap::new(),
         downloads: Vec::new(),
         read_at: None,
         shown: None,
@@ -161,6 +178,33 @@ impl Backend {
                     start(&engine, id).await
                 });
             }
+            Command::Catch(download, reply) => {
+                let events = self.events.clone();
+                tokio::spawn(async move {
+                    match catch(&engine, download).await {
+                        Ok(running) => drop(events.send(Event::Caught(running, reply))),
+                        Err(message) => {
+                            tracing::info!("left a download to the browser: {message}");
+                            let _ = events.send(Event::Changed);
+                            let _ = reply.send(Err(message));
+                        }
+                    }
+                });
+            }
+            Command::Keep(id) => {
+                if let Some(running) = self.caught.remove(&id) {
+                    let name = running.progress().borrow().file_name.clone();
+                    // The window is mostly closed, so a click would seem to do
+                    // nothing.
+                    self.notify("Download started".into(), name.unwrap_or_default());
+                    self.react(Event::Added(id));
+                    self.react(Event::Started(running));
+                }
+            }
+            Command::GiveBack(id) => {
+                self.caught.remove(&id);
+                self.remove(id, true);
+            }
             Command::Resume(id) => self.start(id),
             Command::Restart(id) => self.spawn(async move {
                 engine.restart(id).await.map_err(|error| sentence(&error))?;
@@ -220,6 +264,12 @@ impl Backend {
                 let id = i32::try_from(id).unwrap_or(i32::MAX);
                 ui::run(move |ui| ui.choose(id));
             }
+            Event::Caught(running, reply) => {
+                let id = running.id;
+                self.caught.insert(id, running);
+                // Without a listener, the other side of this command has ended.
+                let _ = reply.send(Ok(id));
+            }
             Event::Failed(message) => {
                 ui::run(move |ui| ui.show_notice(&message));
             }
@@ -249,17 +299,21 @@ impl Backend {
                     self.running.remove(&id);
                 }
                 self.show_active();
-                if self.notifications
-                    && let Some((title, text)) = notification(&progress)
-                {
-                    // Windows can take a moment to show it.
-                    tokio::task::spawn_blocking(move || {
-                        if let Err(error) = oxihaul_platform::notify(&title, &text) {
-                            tracing::debug!("no notification: {error}");
-                        }
-                    });
+                if let Some((title, text)) = notification(&progress) {
+                    self.notify(title, text);
                 }
             }
+        }
+    }
+
+    fn notify(&self, title: String, text: String) {
+        if self.notifications {
+            // Windows can take a moment to show it.
+            tokio::task::spawn_blocking(move || {
+                if let Err(error) = oxihaul_platform::notify(&title, &text) {
+                    tracing::debug!("no notification: {error}");
+                }
+            });
         }
     }
 
@@ -369,6 +423,59 @@ impl Followed {
 async fn start(engine: &Engine, id: Id) -> Result<Event, String> {
     let running = engine.start(id).await.map_err(|error| sentence(&error))?;
     Ok(Event::Started(running))
+}
+
+/// Starts a download from the browser, and waits until its server has given the
+/// same file as to the browser. Otherwise nothing is left of it.
+async fn catch(engine: &Engine, download: BrowserDownload) -> Result<Running, String> {
+    let settings = engine.settings().await.map_err(|error| sentence(&error))?;
+    let folder = match settings.folder {
+        Some(folder) => folder,
+        None => oxihaul_platform::downloads_dir().map_err(|error| sentence(&error))?,
+    };
+    let new = NewDownload {
+        page_url: download.page_url,
+        cookies: download.cookies.map(Cookies::new),
+        user_agent: download.user_agent,
+        file_name: download.file_name,
+        ..NewDownload::new(download.url, folder)
+    };
+    let id = engine.add(new).await.map_err(|error| sentence(&error))?;
+    let problem = match engine.start(id).await {
+        Ok(running) => match timeout(CATCHING, works(&running, download.size)).await {
+            Ok(Ok(())) => return Ok(running),
+            Ok(Err(problem)) => problem,
+            Err(_) => "The server didn't answer in time.".into(),
+        },
+        Err(error) => sentence(&error),
+    };
+    if let Err(error) = engine.remove(id, true).await {
+        tracing::warn!(id, "a refused download is still in the list: {error}");
+    }
+    Err(problem)
+}
+
+/// Waits for the first data of a download.
+async fn works(running: &Running, size: Option<u64>) -> Result<(), String> {
+    let mut progress = running.progress();
+    let now = progress
+        .wait_for(|now| now.ended || !matches!(now.state, State::Queued | State::Connecting))
+        .await
+        .map_err(|_| "Something went wrong.")?;
+    match now.state {
+        State::Downloading | State::Finishing | State::Done => {}
+        // The browser already has a connection that works.
+        State::WaitingToRetry => return Err("The server didn't answer well at once.".into()),
+        _ => {
+            let message = now.message.clone();
+            return Err(message.unwrap_or_else(|| "Something went wrong.".into()));
+        }
+    }
+    // For example a page that asks to log in.
+    if size.is_some() && now.size.is_some() && size != now.size {
+        return Err("The server sent another file than to the browser.".into());
+    }
+    Ok(())
 }
 
 /// Opens something on the user's screen, which can take a moment.

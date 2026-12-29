@@ -3,6 +3,7 @@
 //! A message is JSON with its length in front, as 32 bits in the computer's own
 //! byte order. Firefox uses the same format.
 
+use std::fmt;
 use std::io::{self, Read, Write};
 
 use serde::de::DeserializeOwned;
@@ -11,8 +12,17 @@ use serde::{Deserialize, Serialize};
 /// Longest message that is accepted.
 const LONGEST: usize = 1024 * 1024;
 
+/// Raise this when older programs would misunderstand a message.
+pub const VERSION: u32 = 1;
+
+/// The name under which Firefox finds the bridge.
+pub const BRIDGE: &str = "oxihaul";
+
+/// The only extension that Firefox lets talk to the bridge.
+pub const EXTENSION: &str = "oxihaul@itsgaij";
+
 /// What other programs can ask the running app.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
     /// Open the main window, or bring it to the front.
@@ -23,12 +33,51 @@ pub enum Request {
     ResumeAll,
     /// Pause everything and end the app.
     Quit,
+    /// Which version of these messages the app understands.
+    Hello,
+    /// Take over a download from the browser.
+    AddDownload(BrowserDownload),
+}
+
+impl Request {
+    /// Whether the browser may ask for this. The rest is for Oxihaul's own
+    /// programs.
+    pub fn is_for_browsers(&self) -> bool {
+        matches!(self, Self::Hello | Self::AddDownload(_))
+    }
+}
+
+/// A download that the browser has started, and leaves to the app if it can take
+/// it. Everything in here comes from outside.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserDownload {
+    pub url: String,
+    /// The page the link was on, as far as the browser tells the server.
+    pub page_url: Option<String>,
+    /// As in the header that the browser sent.
+    pub cookies: Option<String>,
+    pub user_agent: Option<String>,
+    /// The name the page wants, if the server doesn't give one.
+    pub file_name: Option<String>,
+    /// How many bytes the server promised the browser.
+    pub size: Option<u64>,
+}
+
+/// Nothing in it may end up in a log.
+impl fmt::Debug for BrowserDownload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("BrowserDownload")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Answer {
+    /// For a download from the browser: the app has it, so the browser can stop.
     Done,
+    Hello {
+        version: u32,
+    },
     /// The app is about to end, so it no longer does anything else.
     Quitting,
     Failed {
@@ -56,7 +105,8 @@ pub fn read<T: DeserializeOwned>(stream: &mut impl Read) -> io::Result<T> {
     }
     let mut text = vec![0; length];
     stream.read_exact(&mut text)?;
-    Ok(serde_json::from_slice(&text)?)
+    // By itself, a text that stops too early would look like a closed line.
+    serde_json::from_slice(&text).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 #[cfg(test)]
@@ -79,9 +129,29 @@ mod tests {
     }
 
     #[test]
+    fn reads_what_the_extension_sends() {
+        let read = |text: &str| serde_json::from_str::<Request>(text).unwrap();
+        let request = read(
+            r#"{"type":"add_download","url":"https://a.test/b","cookies":"c=5ecret","size":7}"#,
+        );
+        assert!(request.is_for_browsers());
+        assert!(!format!("{request:?}").contains("5ecret"));
+        let Request::AddDownload(download) = request else {
+            panic!("{request:?}");
+        };
+        assert_eq!(download.url, "https://a.test/b");
+        assert_eq!(download.cookies.as_deref(), Some("c=5ecret"));
+        assert_eq!((download.size, download.page_url), (Some(7), None));
+        assert!(read(r#"{"type":"hello"}"#).is_for_browsers());
+        assert!(!read(r#"{"type":"quit"}"#).is_for_browsers());
+    }
+
+    #[test]
     fn refuses_nonsense() {
         let huge = u32::MAX.to_ne_bytes();
         assert!(read::<Request>(&mut huge.as_slice()).is_err());
+        let empty = read::<Request>(&mut [0; 4].as_slice()).unwrap_err();
+        assert_eq!(empty.kind(), io::ErrorKind::InvalidData);
         let mut unknown = 14u32.to_ne_bytes().to_vec();
         unknown.extend(b"{\"type\":\"fly\"}");
         assert!(read::<Request>(&mut unknown.as_slice()).is_err());
