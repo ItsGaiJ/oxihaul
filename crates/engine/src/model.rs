@@ -166,6 +166,8 @@ pub struct Download {
     pub url: String,
     pub page_url: Option<String>,
     pub folder: PathBuf,
+    /// Where the file goes once it is finished, if not to `folder`.
+    pub(crate) move_to: Option<PathBuf>,
     pub wanted_name: Option<String>,
     /// Known once the server has answered.
     pub file_name: Option<String>,

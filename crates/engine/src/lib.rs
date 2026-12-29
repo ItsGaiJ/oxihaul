@@ -8,6 +8,7 @@ mod job;
 mod limiter;
 mod lock;
 mod model;
+mod moving;
 mod names;
 mod segments;
 mod store;
@@ -15,7 +16,7 @@ mod store;
 use std::collections::HashMap;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -266,6 +267,40 @@ impl Engine {
         self.0.store.set_state(id, State::Queued, None).await
     }
 
+    /// Chooses where the finished file goes. A running download isn't disturbed:
+    /// its file moves at the end. If that fails, the file stays where it is, and
+    /// the download gets a warning.
+    pub async fn set_folder(&self, id: Id, folder: &Path) -> Result<(), Error> {
+        let folder = std::path::absolute(folder)?;
+        self.0.store.set_move_to(id, folder).await?;
+        self.finish_move(id).await
+    }
+
+    /// Moves the files that were finished when a crash or a shutdown came in
+    /// between.
+    pub async fn finish_moves(&self) -> Result<(), Error> {
+        for download in self.0.store.list().await? {
+            if download.move_to.is_some() {
+                self.finish_move(download.id).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn finish_move(&self, id: Id) -> Result<(), Error> {
+        let download = self.0.store.get(id).await?;
+        if download.state != State::Done || download.move_to.is_none() {
+            // Whoever finishes it moves it too.
+            return Ok(());
+        }
+        // Without the lock, it is being moved right now.
+        if let Some(lock) = Lock::take(&self.0.locks, id, PATIENCE).await? {
+            moving::settle(&self.0.store, id).await?;
+            lock.delete();
+        }
+        Ok(())
+    }
+
     /// Throws away the progress, so the next start begins again.
     pub async fn restart(&self, id: Id) -> Result<(), Error> {
         let (_lock, download) = self.take_over(id).await?;
@@ -349,7 +384,7 @@ impl Engine {
     }
 }
 
-fn delete_if_there(path: &std::path::Path) -> io::Result<()> {
+fn delete_if_there(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),

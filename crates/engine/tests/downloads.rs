@@ -908,6 +908,94 @@ async fn missing_or_damaged_progress_is_noticed() {
 }
 
 #[tokio::test]
+async fn a_file_goes_where_it_was_sent_while_downloading() {
+    let test = Setup::new().await;
+    // On many computers this is another disk than the one for temporary files.
+    let elsewhere = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let folder = elsewhere.path().join("new");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("A.bin"), "old").unwrap();
+
+    // A link that works only once: stopping it would lose the file.
+    let file = Behaviour {
+        speed: Some(MB),
+        ..Behaviour::new(MB)
+    };
+    let running = test.begin(test.new_download("/a.bin", &file)).await;
+    let id = running.id;
+    let begun = |now: &Progress| now.received > 0;
+    running.progress().wait_for(begun).await.unwrap();
+    let before = test.server.stats("/a.bin").requests.len();
+    test.engine.set_folder(id, &folder).await.unwrap();
+    let end = running.ended().await;
+    assert_done(&end);
+    assert_eq!(end.file_name.as_deref(), Some("a (1).bin"));
+    assert_eq!(end.warning, None);
+    assert_eq!(test.server.stats("/a.bin").requests.len(), before);
+    let path = test.engine.get(id).await.unwrap().path().unwrap();
+    assert_eq!(path, folder.join("a (1).bin"));
+    assert!(fs::read(path).unwrap() == file.read(0, MB as usize));
+    assert_eq!(fs::read(folder.join("A.bin")).unwrap(), b"old");
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 2);
+    assert!(test.names().is_empty(), "nothing is left behind");
+}
+
+#[tokio::test]
+async fn a_finished_file_can_move() {
+    let test = Setup::new().await;
+    let file = Behaviour::new(1000);
+    let (id, _) = test.get("/a.bin", &file).await;
+    // The same folder changes nothing.
+    test.engine.set_folder(id, &test.files).await.unwrap();
+    test.check("a.bin", &file);
+    let folder = test.files.join("new");
+    test.engine.set_folder(id, &folder).await.unwrap();
+    let download = test.engine.get(id).await.unwrap();
+    assert_eq!(download.path().unwrap(), folder.join("a.bin"));
+    test.check("new/a.bin", &file);
+
+    // A folder can't be made where a file is.
+    test.engine
+        .set_folder(id, &folder.join("a.bin"))
+        .await
+        .unwrap();
+    let download = test.engine.get(id).await.unwrap();
+    assert_eq!(download.path().unwrap(), folder.join("a.bin"));
+    assert!(download.warning.unwrap().contains("still in"));
+    test.check("new/a.bin", &file);
+
+    let gone = test.engine.set_folder(id + 1, &folder).await;
+    assert!(matches!(gone, Err(Error::NoSuchDownload(_))));
+}
+
+#[tokio::test]
+async fn a_move_that_a_crash_stopped_is_finished_later() {
+    let test = Setup::new().await;
+    let file = Behaviour::new(1000);
+    let (id, _) = test.get("/a.bin", &file).await;
+    let folder = test.files.join("new");
+    let sql = format!("UPDATE downloads SET move_to = '{}'", folder.display());
+    edit(&test, &sql);
+    test.engine.finish_moves().await.unwrap();
+    test.check("new/a.bin", &file);
+
+    // This time it came after the move.
+    let sql = format!("UPDATE downloads SET folder = '{}'", test.files.display());
+    edit(&test, &sql);
+    edit(
+        &test,
+        &sql.replace("SET folder", "SET move_to").replace(
+            &test.files.display().to_string(),
+            &folder.display().to_string(),
+        ),
+    );
+    test.engine.finish_moves().await.unwrap();
+    let download = test.engine.get(id).await.unwrap();
+    assert_eq!(download.path().unwrap(), folder.join("a.bin"));
+    assert_eq!(download.warning, None);
+}
+
+#[tokio::test]
 async fn bad_links_are_refused() {
     let test = Setup::new().await;
     for link in ["", "file:///etc/passwd", "ftp://a.test/b", "magnet:?xt=1"] {

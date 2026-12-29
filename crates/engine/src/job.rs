@@ -178,6 +178,10 @@ impl Job {
         if let Err(error) = inner.store.set_state(id, state, problem.clone()).await {
             tracing::error!(id, %error, "the final state can't be saved");
         }
+        let moved = match state {
+            State::Done => crate::moving::settle(&inner.store, id).await,
+            _ => Ok(self.download),
+        };
         inner.active.lock().unwrap().remove(&id);
         // Let go of the lock before saying so, since the next step may need it.
         if state == State::Done {
@@ -190,6 +194,13 @@ impl Job {
             progress.state = state;
             progress.problem = problem;
             progress.message = message;
+            match moved {
+                Ok(download) => {
+                    progress.file_name = download.file_name;
+                    progress.warning = download.warning;
+                }
+                Err(error) => tracing::error!(id, %error, "a finished file wasn't moved"),
+            }
             progress.ended = true;
         });
     }
@@ -790,7 +801,7 @@ async fn wait_for_stop(inner: Arc<Inner>, id: Id, mut commands: watch::Receiver<
 }
 
 /// Runs disk work without holding up the network.
-async fn blocking<T: Send + 'static>(
+pub async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
     spawn_blocking(work).await.map_err(io::Error::other)?

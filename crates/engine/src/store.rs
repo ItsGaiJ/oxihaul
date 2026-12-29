@@ -21,8 +21,11 @@ const LONGEST_WAIT: Duration = Duration::from_secs(10);
 
 /// Each one brings the database to the next version, starting from an empty one.
 /// Add another when a table changes, and never edit those that were released.
-const MIGRATIONS: [&str; 2] = [VERSION_1, VERSION_2];
+const MIGRATIONS: [&str; 3] = [VERSION_1, VERSION_2, VERSION_3];
 const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
+
+/// Where a file goes once it is finished, if that was chosen after it began.
+const VERSION_3: &str = "ALTER TABLE downloads ADD COLUMN move_to TEXT;";
 
 /// How the browser introduced itself, for downloads that came from one.
 const VERSION_2: &str = "
@@ -341,6 +344,51 @@ impl Store {
         .await
     }
 
+    /// Chooses where the file goes once it is finished.
+    pub async fn set_move_to(&self, id: Id, folder: PathBuf) -> Result<(), Error> {
+        let folder = folder.to_str().ok_or(Error::BadFolder)?.to_owned();
+        let changed = self
+            .run(move |db| {
+                db.execute(
+                    "UPDATE downloads SET move_to = ?2 WHERE id = ?1",
+                    params![id, folder],
+                )
+            })
+            .await?;
+        if changed == 0 {
+            return Err(Error::NoSuchDownload(id));
+        }
+        Ok(())
+    }
+
+    /// Records where a finished file is now.
+    pub async fn moved(&self, id: Id, folder: PathBuf, name: String) -> Result<(), Error> {
+        let folder = folder.to_str().ok_or(Error::BadFolder)?.to_owned();
+        self.run(move |db| {
+            // Another folder may have been chosen in the meantime.
+            db.execute(
+                "UPDATE downloads SET folder = ?2, file_name = ?3,
+                 move_to = NULLIF(move_to, ?2) WHERE id = ?1",
+                params![id, folder, name],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Records that a finished file had to stay where it is.
+    pub async fn not_moved(&self, id: Id, folder: PathBuf, warning: String) -> Result<(), Error> {
+        let folder = folder.to_str().ok_or(Error::BadFolder)?.to_owned();
+        self.run(move |db| {
+            db.execute(
+                "UPDATE downloads SET warning = ?3, move_to = NULLIF(move_to, ?2) WHERE id = ?1",
+                params![id, folder, warning],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn set_url(&self, id: Id, url: String, keep_cookies: bool) -> Result<(), Error> {
         self.run(move |db| {
             if !keep_cookies {
@@ -579,7 +627,7 @@ fn select(rest: &str) -> String {
     format!(
         "SELECT id, url, page_url, folder, wanted_name, file_name, part_name, size, etag,
          last_modified, resumable, state, problem, message, warning, checksum, speed_limit,
-         connections, created_at, finished_at,
+         connections, created_at, finished_at, move_to,
          (SELECT COALESCE(SUM(written), 0) FROM segments WHERE download_id = downloads.id)
          FROM downloads {rest}"
     )
@@ -610,7 +658,8 @@ fn read(row: &Row) -> rusqlite::Result<Download> {
         connections: row.get(17)?,
         created_at: row.get(18)?,
         finished_at: row.get(19)?,
-        written: unsigned(row.get(20)?),
+        move_to: row.get::<_, Option<String>>(20)?.map(PathBuf::from),
+        written: unsigned(row.get(21)?),
     })
 }
 
