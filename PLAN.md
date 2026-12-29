@@ -5,7 +5,7 @@ A native download manager for Windows, macOS and Linux, written in Rust with a S
 - **Licence:** GPLv3 or later
 - **First release:** Windows 10 and 11, with Firefox
 - **Next release:** macOS and Linux, with Firefox
-- **Status:** stage 1 is finished on all three systems; stage 2 works on Windows and Linux, and waits for the automatic build on macOS
+- **Status:** stage 1 is finished on all three systems; stages 2 and 3 are finished on Windows, pass their tests on Linux, and wait for the automatic build on macOS
 - **Last updated:** 29 December 2026
 
 ## 1. Goal
@@ -241,12 +241,12 @@ Keep a schema version in the database from the first release, so updates can mig
 
 1. The extension watches response headers and spots downloads by `Content-Disposition` or file type.
 2. It sends the link, page link, cookies, user agent and suggested name to Oxihaul.
-3. It cancels the browser's download **only after** Oxihaul confirms it accepted it.
+3. It cancels the browser's download **only after** Oxihaul confirms it accepted it. Oxihaul confirms once the server has given it the same file, so a link that works only once stays with the browser.
 4. If there's no answer in time, Firefox downloads the file as usual.
 
 Leave these to Firefox: `blob:` and `data:` links, form downloads that use `POST`, and private windows unless the user allows them.
 
-Hold a key while clicking to skip Oxihaul for one download. Sites and file types can be excluded in settings.
+Hold Alt while clicking to skip Oxihaul for one download. Sites and file types can be excluded in settings.
 
 ### Registering the bridge
 
@@ -379,9 +379,9 @@ Stages 1 to 6 are finished and tested on Windows. macOS and Linux only need to b
 
 ### Stage 3: Firefox
 
-- [ ] Bridge, local channel and registration
-- [ ] Extension that catches downloads
-- [ ] Safe fallback when the app doesn't answer
+- [x] Bridge, local channel and registration
+- [x] Extension that catches downloads
+- [x] Safe fallback when the app doesn't answer
 
 **Done when:** a click starts the download in under a second with the window closed, and closing Firefox doesn't close Oxihaul.
 
@@ -456,6 +456,8 @@ Run these on every push, on Windows, macOS and Linux:
 | Processor use when idle | Close to 0% |
 
 Measured in stage 2 on Windows 10: 19 MB with only the tray icon, 29 MB while downloading, and no processor use when idle.
+
+Measured in stage 3 on Windows 10 with Firefox 162 and a server on the same computer: 0.4 to 0.9 seconds from the click to the first byte, with the window closed.
 
 ## 11. Security and privacy
 
