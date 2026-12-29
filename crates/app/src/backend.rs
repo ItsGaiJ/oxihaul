@@ -18,7 +18,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout};
 
-use crate::ui::{self, Row};
+use crate::ui::{self, Question, Row};
 use crate::view;
 
 /// How often the window is updated while something downloads here.
@@ -44,6 +44,8 @@ pub enum Command {
     Catch(BrowserDownload, mpsc::Sender<Result<Id, String>>),
     /// The browser knows that its download is here now.
     Keep(Id),
+    /// The user wants a download from the browser, and its file in this folder.
+    Accept(Id, PathBuf),
     /// The browser went on without waiting for the answer.
     GiveBack(Id),
     Save(Settings),
@@ -67,7 +69,7 @@ pub enum Command {
 enum Event {
     Added(Id),
     /// A download from the browser works, and this is where to say so.
-    Caught(Running, mpsc::Sender<Result<Id, String>>),
+    Caught(Caught, mpsc::Sender<Result<Id, String>>),
     Started(Running),
     Ended(Id, Progress),
     /// Something changed in the database.
@@ -82,12 +84,23 @@ struct Backend {
     window_open: bool,
     running: HashMap<Id, Followed>,
     /// Works, but the browser doesn't know yet that it can stop.
-    caught: HashMap<Id, Running>,
+    caught: HashMap<Id, Caught>,
+    /// The user is being asked about these, while they already download. Holds
+    /// back what to say about the end of each.
+    asking: HashMap<Id, Option<(String, String)>>,
     downloads: Vec<Download>,
     /// When `downloads` was read. `None` if it must be read again.
     read_at: Option<Instant>,
     /// What the window shows now.
     shown: Option<(Vec<Row>, String)>,
+}
+
+/// A download that just came from the browser.
+struct Caught {
+    running: Running,
+    link: String,
+    /// Whether the user wants to be asked about it.
+    ask: bool,
 }
 
 /// A download that runs in this process.
@@ -107,10 +120,20 @@ pub async fn run(engine: Engine, mut commands: UnboundedReceiver<Command>, notif
         window_open: false,
         running: HashMap::new(),
         caught: HashMap::new(),
+        asking: HashMap::new(),
         downloads: Vec::new(),
         read_at: None,
         shown: None,
     };
+    // Moving a large file to another disk can take minutes.
+    let engine = backend.engine.clone();
+    backend.spawn(async move {
+        engine
+            .finish_moves()
+            .await
+            .map_err(|error| sentence(&error))?;
+        Ok(Event::Changed)
+    });
     // Go on with what a crash or a shutdown of the computer interrupted.
     backend
         .resume_where(|download| download.problem == Some(Problem::Interrupted))
@@ -182,7 +205,7 @@ impl Backend {
                 let events = self.events.clone();
                 tokio::spawn(async move {
                     match catch(&engine, download).await {
-                        Ok(running) => drop(events.send(Event::Caught(running, reply))),
+                        Ok(caught) => drop(events.send(Event::Caught(caught, reply))),
                         Err(message) => {
                             tracing::info!("left a download to the browser: {message}");
                             let _ = events.send(Event::Changed);
@@ -192,14 +215,40 @@ impl Backend {
                 });
             }
             Command::Keep(id) => {
-                if let Some(running) = self.caught.remove(&id) {
-                    let name = running.progress().borrow().file_name.clone();
-                    // The window is mostly closed, so a click would seem to do
-                    // nothing.
-                    self.notify("Download started".into(), name.unwrap_or_default());
+                if let Some(Caught { running, link, ask }) = self.caught.remove(&id) {
+                    let now = running.progress().borrow().clone();
+                    let name = now.file_name.unwrap_or_default();
                     self.react(Event::Added(id));
+                    if ask {
+                        // It goes on in the meantime: the browser has let go of
+                        // it, and some links work only once.
+                        self.asking.insert(id, None);
+                        let size = now.size;
+                        ui::run(move |ui| {
+                            ui.ask(Question {
+                                id,
+                                link,
+                                name,
+                                size,
+                            });
+                        });
+                    } else {
+                        // The window is mostly closed, so a click would seem to
+                        // do nothing.
+                        self.notify("Download started".into(), name);
+                    }
                     self.react(Event::Started(running));
                 }
+            }
+            Command::Accept(id, folder) => {
+                if let Some((title, text)) = self.asking.remove(&id).flatten() {
+                    self.notify(title, text);
+                }
+                self.spawn(async move {
+                    let moved = engine.set_folder(id, &folder).await;
+                    moved.map_err(|error| sentence(&error))?;
+                    Ok(Event::Changed)
+                });
             }
             Command::GiveBack(id) => {
                 self.caught.remove(&id);
@@ -214,8 +263,14 @@ impl Backend {
                 engine.pause(id).await.map_err(|error| sentence(&error))?;
                 Ok(Event::Changed)
             }),
-            Command::Remove(id) => self.remove(id, false),
-            Command::DeleteFile(id) => self.remove(id, true),
+            Command::Remove(id) => {
+                self.asking.remove(&id);
+                self.remove(id, false);
+            }
+            Command::DeleteFile(id) => {
+                self.asking.remove(&id);
+                self.remove(id, true);
+            }
             Command::OpenFile(id) => self.spawn(async move {
                 let download = engine.get(id).await.map_err(|error| sentence(&error))?;
                 let file = download.path().ok_or("The file has no name yet.")?;
@@ -264,9 +319,9 @@ impl Backend {
                 let id = i32::try_from(id).unwrap_or(i32::MAX);
                 ui::run(move |ui| ui.choose(id));
             }
-            Event::Caught(running, reply) => {
-                let id = running.id;
-                self.caught.insert(id, running);
+            Event::Caught(caught, reply) => {
+                let id = caught.running.id;
+                self.caught.insert(id, caught);
                 // Without a listener, the other side of this command has ended.
                 let _ = reply.send(Ok(id));
             }
@@ -299,7 +354,10 @@ impl Backend {
                     self.running.remove(&id);
                 }
                 self.show_active();
-                if let Some((title, text)) = notification(&progress) {
+                let news = notification(&progress);
+                if let Some(held) = self.asking.get_mut(&id) {
+                    *held = news;
+                } else if let Some((title, text)) = news {
                     self.notify(title, text);
                 }
             }
@@ -427,12 +485,13 @@ async fn start(engine: &Engine, id: Id) -> Result<Event, String> {
 
 /// Starts a download from the browser, and waits until its server has given the
 /// same file as to the browser. Otherwise nothing is left of it.
-async fn catch(engine: &Engine, download: BrowserDownload) -> Result<Running, String> {
+async fn catch(engine: &Engine, download: BrowserDownload) -> Result<Caught, String> {
     let settings = engine.settings().await.map_err(|error| sentence(&error))?;
     let folder = match settings.folder {
         Some(folder) => folder,
         None => oxihaul_platform::downloads_dir().map_err(|error| sentence(&error))?,
     };
+    let link = download.url.clone();
     let new = NewDownload {
         page_url: download.page_url,
         cookies: download.cookies.map(Cookies::new),
@@ -443,7 +502,13 @@ async fn catch(engine: &Engine, download: BrowserDownload) -> Result<Running, St
     let id = engine.add(new).await.map_err(|error| sentence(&error))?;
     let problem = match engine.start(id).await {
         Ok(running) => match timeout(CATCHING, works(&running, download.size)).await {
-            Ok(Ok(())) => return Ok(running),
+            Ok(Ok(())) => {
+                return Ok(Caught {
+                    running,
+                    link,
+                    ask: !settings.start_without_asking,
+                });
+            }
             Ok(Err(problem)) => problem,
             Err(_) => "The server didn't answer in time.".into(),
         },

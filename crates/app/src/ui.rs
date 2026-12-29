@@ -2,11 +2,12 @@
 //! except [`run`], which brings other threads' work to it.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
-use oxihaul_engine::{Preview, Settings};
+use oxihaul_engine::{Id, Preview, Settings};
 use oxihaul_protocol::{Answer, Request};
 use slint::winit_030::WinitWindowAccessor;
 use slint::{
@@ -55,6 +56,10 @@ pub struct Ui {
     /// These two belong to the window and close with it.
     adding: RefCell<Option<Adding>>,
     settings_window: RefCell<Option<SettingsWindow>>,
+    /// The question that is open now. It doesn't need the window.
+    asking: RefCell<Option<Asking>>,
+    /// The next ones, so a page can't cover the screen with windows.
+    questions: RefCell<VecDeque<Question>>,
     /// Where the window was when it closed, and its size.
     place: Cell<Option<(PhysicalPosition, PhysicalSize)>>,
     /// Index into [`LIMITS`].
@@ -75,6 +80,21 @@ struct Adding {
     asked: RefCell<String>,
     /// Waits until the user stops typing.
     typing: Timer,
+}
+
+/// Whether the user wants a file from the browser, and where. It downloads in
+/// the meantime.
+pub struct Question {
+    pub id: Id,
+    pub link: String,
+    pub name: String,
+    pub size: Option<u64>,
+}
+
+struct Asking {
+    main: AddWindow,
+    id: Id,
+    folder: RefCell<PathBuf>,
 }
 
 struct Window {
@@ -98,6 +118,8 @@ pub fn start(commands: UnboundedSender<Command>, settings: Settings) -> Result<(
         window: RefCell::default(),
         adding: RefCell::default(),
         settings_window: RefCell::default(),
+        asking: RefCell::default(),
+        questions: RefCell::default(),
         place: Cell::default(),
         limit: Cell::new(0),
         settings: RefCell::new(settings),
@@ -206,9 +228,13 @@ impl Ui {
         main.on_pause(self.action_with(|ui, id: i32| ui.send(Command::Pause(id.into()))));
         main.on_resume(self.action_with(|ui, id: i32| ui.send(Command::Resume(id.into()))));
         main.on_restart(self.action_with(|ui, id: i32| ui.send(Command::Restart(id.into()))));
-        main.on_remove(self.action_with(|ui, id: i32| ui.send(Command::Remove(id.into()))));
+        main.on_remove(self.action_with(|ui, id: i32| {
+            ui.send(Command::Remove(id.into()));
+            ui.stop_asking_about(id.into());
+        }));
         main.on_delete_file(self.action_with(|ui, id: i32| {
             ui.send(Command::DeleteFile(id.into()));
+            ui.stop_asking_about(id.into());
         }));
         main.on_open_file(self.action_with(|ui, id: i32| ui.send(Command::OpenFile(id.into()))));
         main.on_open_folder(self.action_with(|ui, id: i32| {
@@ -287,6 +313,11 @@ impl Ui {
     fn quit(&self) {
         if !self.quitting.replace(true) {
             self.close();
+            // Unanswered questions change nothing: those downloads stay.
+            self.questions.take();
+            if let Some(asking) = self.asking.take() {
+                discard(asking.main);
+            }
             self.send(Command::Quit);
         }
     }
@@ -370,7 +401,7 @@ impl Ui {
                 }
             }));
             main.set_stop_asking(self.settings.borrow().start_without_asking);
-            self.show_small(&main, main.get_wanted_width(), main.get_wanted_height());
+            self.show_over_main(&main, main.get_wanted_width(), main.get_wanted_height());
             let adding = Adding {
                 main,
                 folder: RefCell::default(),
@@ -446,9 +477,7 @@ impl Ui {
         };
         match answer {
             Ok(preview) => {
-                let size = preview.size.map(view::bytes);
-                let size = size.unwrap_or_else(|| "Size not known".into());
-                adding.main.set_size(size.into());
+                adding.main.set_size(size_text(preview.size).into());
                 adding.main.set_name(preview.file_name.into());
             }
             Err(problem) => adding.show_note(&problem, true),
@@ -470,6 +499,133 @@ impl Ui {
         self.add(link.trim(), folder);
         if self.settings.borrow().start_without_asking != start {
             self.change_settings(|settings| settings.start_without_asking = start);
+        }
+    }
+
+    /// Asks about a download from the browser, after the questions before it.
+    pub fn ask(self: &Rc<Self>, question: Question) {
+        self.questions.borrow_mut().push_back(question);
+        self.ask_next();
+    }
+
+    fn ask_next(self: &Rc<Self>) {
+        while self.asking.borrow().is_none() {
+            let Some(question) = self.questions.borrow_mut().pop_front() else {
+                return;
+            };
+            // The user may just have said not to ask again.
+            if !self.settings.borrow().start_without_asking {
+                match self.open_question(&question) {
+                    Ok(()) => return,
+                    Err(error) => tracing::error!("a question can't be shown: {error}"),
+                }
+            }
+            self.send(Command::Accept(question.id, self.folder()));
+        }
+    }
+
+    fn open_question(self: &Rc<Self>, question: &Question) -> Result<(), PlatformError> {
+        let main = AddWindow::new()?;
+        main.set_appearance(self.appearance());
+        main.set_from_browser(true);
+        main.set_link(question.link.as_str().into());
+        main.set_name(question.name.as_str().into());
+        main.set_size(size_text(question.size).into());
+        main.set_ready(true);
+        main.window().on_close_requested(self.action(|ui| {
+            ui.refuse();
+            CloseRequestResponse::HideWindow
+        }));
+        main.on_download(self.action(|ui| ui.accept()));
+        main.on_pick_folder(self.action(|ui| {
+            if let Some(asking) = &*ui.asking.borrow() {
+                let (id, start) = (asking.id, asking.folder.borrow().clone());
+                ui.pick_folder(&asking.main, &start, move |ui, folder| {
+                    let asking = ui.asking.borrow();
+                    if let Some(asking) = asking.as_ref().filter(|now| now.id == id) {
+                        asking.show_folder(folder);
+                    }
+                });
+            }
+        }));
+        let asking = Asking {
+            main,
+            id: question.id,
+            folder: RefCell::default(),
+        };
+        asking.show_folder(self.folder());
+        self.show_in_middle(&asking);
+        self.asking.replace(Some(asking));
+        Ok(())
+    }
+
+    /// Shows a question in the middle of the screen. It has no owner, because
+    /// it must stay when the main window closes.
+    fn show_in_middle(self: &Rc<Self>, asking: &Asking) {
+        let (ui, id) = (Rc::downgrade(self), asking.id);
+        let window = asking.main.clone_strong();
+        let showing = slint::spawn_local(async move {
+            // The first window of all takes the system a moment to make.
+            let made = window.window().winit_window().await;
+            let still_asking = ui
+                .upgrade()
+                .is_some_and(|ui| ui.asking.borrow().as_ref().is_some_and(|now| now.id == id));
+            if !still_asking {
+                return;
+            }
+            let screen = made
+                .ok()
+                .and_then(|made| made.current_monitor().or(made.primary_monitor()));
+            if let Some(screen) = screen {
+                let (start, size) = (screen.position(), screen.size());
+                #[allow(clippy::cast_possible_truncation)]
+                let pixels = |length: f32| (f64::from(length) * screen.scale_factor()) as i32;
+                let x = size.width.cast_signed() - pixels(window.get_wanted_width());
+                let y = size.height.cast_signed() - pixels(window.get_wanted_height());
+                let place = PhysicalPosition::new(start.x + x / 2, start.y + y / 2);
+                window.window().set_position(place);
+            }
+            if let Err(error) = window.show() {
+                tracing::error!("a window can't be shown: {error}");
+            }
+            window.invoke_take_focus();
+            focus(&window);
+        });
+        if let Err(error) = showing {
+            tracing::error!("a question can't be shown: {error}");
+        }
+    }
+
+    /// Keeps the download that was asked about.
+    fn accept(self: &Rc<Self>) {
+        let Some(asking) = self.asking.take() else {
+            return;
+        };
+        self.send(Command::Accept(asking.id, asking.folder.take()));
+        if asking.main.get_stop_asking() {
+            self.change_settings(|settings| settings.start_without_asking = true);
+        }
+        discard(asking.main);
+        self.ask_next();
+    }
+
+    /// Throws away the download that was asked about.
+    fn refuse(self: &Rc<Self>) {
+        if let Some(asking) = self.asking.take() {
+            self.send(Command::DeleteFile(asking.id));
+            discard(asking.main);
+            self.ask_next();
+        }
+    }
+
+    /// Drops the question about a download that is gone.
+    fn stop_asking_about(self: &Rc<Self>, id: Id) {
+        self.questions
+            .borrow_mut()
+            .retain(|question| question.id != id);
+        if let Some(asking) = self.asking.borrow_mut().take_if(|asking| asking.id == id) {
+            discard(asking.main);
+            self.ask_next();
         }
     }
 
@@ -510,7 +666,7 @@ impl Ui {
             self.show_settings();
             self.show_autostart();
             if let Some(main) = &*self.settings_window.borrow() {
-                self.show_small(main, main.get_wanted_width(), main.get_wanted_height());
+                self.show_over_main(main, main.get_wanted_width(), main.get_wanted_height());
             }
         }
         if let Some(main) = &*self.settings_window.borrow() {
@@ -526,7 +682,7 @@ impl Ui {
     }
 
     /// Shows a small window over the main one, where the user is looking.
-    fn show_small(&self, small: &(impl ComponentHandle + 'static), width: f32, height: f32) {
+    fn show_over_main(&self, small: &(impl ComponentHandle + 'static), width: f32, height: f32) {
         let window = self.window.borrow();
         let owner = window.as_ref().map(|window| &window.main);
         if let Some(owner) = owner {
@@ -632,6 +788,9 @@ impl Ui {
         if let Some(adding) = &*self.adding.borrow() {
             adding.main.set_appearance(appearance);
         }
+        if let Some(asking) = &*self.asking.borrow() {
+            asking.main.set_appearance(appearance);
+        }
         if let Some(main) = &*self.settings_window.borrow() {
             main.set_appearance(appearance);
             main.set_folder(view::short_path(&self.folder(), PATH_LENGTH).into());
@@ -717,6 +876,14 @@ impl Adding {
     }
 }
 
+impl Asking {
+    fn show_folder(&self, folder: PathBuf) {
+        self.main
+            .set_folder(view::short_path(&folder, PATH_LENGTH).into());
+        self.folder.replace(folder);
+    }
+}
+
 impl Window {
     /// Keeps the buttons in step with the chosen row. Without one, the first
     /// row is chosen.
@@ -737,6 +904,10 @@ impl Window {
             self.main.set_current(row);
         }
     }
+}
+
+fn size_text(size: Option<u64>) -> String {
+    size.map_or_else(|| "Size not known".into(), view::bytes)
 }
 
 /// Brings a window to the front.

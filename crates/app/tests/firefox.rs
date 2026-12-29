@@ -192,6 +192,7 @@ impl Setup {
         };
         let settings = Settings {
             folder: Some(test.dir.path().join("oxihaul")),
+            start_without_asking: true,
             ..Settings::default()
         };
         test.engine.save_settings(settings).await.unwrap();

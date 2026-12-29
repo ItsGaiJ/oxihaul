@@ -243,6 +243,7 @@ Keep a schema version in the database from the first release, so updates can mig
 2. It sends the link, page link, cookies, user agent and suggested name to Oxihaul.
 3. It cancels the browser's download **only after** Oxihaul confirms it accepted it. Oxihaul confirms once the server has given it the same file, so a link that works only once stays with the browser.
 4. If there's no answer in time, Firefox downloads the file as usual.
+5. Unless "Start downloads without asking" is on, a small window then asks whether to keep the file, and where. It downloads in the meantime, because Firefox has already let go of it. If another folder is chosen, the finished file moves there.
 
 Leave these to Firefox: `blob:` and `data:` links, form downloads that use `POST`, and private windows unless the user allows them.
 

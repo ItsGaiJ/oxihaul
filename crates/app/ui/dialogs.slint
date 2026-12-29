@@ -93,6 +93,8 @@ component Line inherits HorizontalLayout {
 
 export component AddWindow inherits SmallWindow {
     in-out property <Appearance> appearance <=> Theme.appearance;
+    // Whether a browser chose the link, so it can't change any more.
+    in property <bool> from-browser;
     in-out property <string> link;
     // What the server said about the link.
     in property <string> name;
@@ -111,7 +113,7 @@ export component AddWindow inherits SmallWindow {
     callback download;
     callback pick-folder;
 
-    title: "Add download";
+    title: root.from-browser ? "New download" : "Add download";
     forward-focus: field;
     accepted => {
         root.try-download();
@@ -133,6 +135,7 @@ export component AddWindow inherits SmallWindow {
             horizontal-stretch: 1;
             text <=> root.link;
             placeholder: "Paste a link";
+            read-only: root.from-browser;
             edited => {
                 root.link-edited();
             }

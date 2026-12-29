@@ -388,6 +388,7 @@ export component WindowButtons inherits HorizontalLayout {
 export component Field inherits Rectangle {
     in-out property <string> text <=> input.text;
     in property <string> placeholder;
+    in property <bool> read-only <=> input.read-only;
     callback edited;
     callback accepted;
     callback cancelled;

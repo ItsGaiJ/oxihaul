@@ -30,6 +30,7 @@ impl Setup {
         let engine = Engine::open(Config::new(dir.path().join("data"))).unwrap();
         let settings = Settings {
             folder: Some(dir.path().join("files")),
+            start_without_asking: true,
             ..Settings::default()
         };
         engine.save_settings(settings).await.unwrap();
@@ -43,20 +44,24 @@ impl Setup {
     /// Starts the app with only its tray icon.
     async fn with_app() -> Self {
         let test = Self::new().await;
+        test.start_app();
+        test
+    }
+
+    fn start_app(&self) {
         let mut app = Command::new(env!("CARGO_BIN_EXE_oxihaul"))
             .args(["--tray", "--no-notifications", "--data-dir"])
-            .arg(test.data_dir())
+            .arg(self.data_dir())
             .stdin(Stdio::null())
             .spawn()
             .unwrap();
         // It ends when the test asks it to.
         std::thread::spawn(move || app.wait());
         let give_up = Instant::now() + PATIENCE;
-        while oxihaul_platform::connect(&test.data_dir()).is_err() {
+        while oxihaul_platform::connect(&self.data_dir()).is_err() {
             assert!(Instant::now() < give_up, "the app didn't start");
             sleep(Duration::from_millis(20));
         }
-        test
     }
 
     fn data_dir(&self) -> PathBuf {
@@ -219,6 +224,34 @@ async fn a_browser_that_gives_up_gets_its_download_back() {
     }
     test.wait_until_empty().await;
     assert_eq!(fs::read_dir(test.file("")).unwrap().count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_goes_on_while_the_user_is_asked() {
+    let test = Setup::new().await;
+    let settings = Settings {
+        start_without_asking: false,
+        ..test.engine.settings().await.unwrap()
+    };
+    test.engine.save_settings(settings).await.unwrap();
+    test.start_app();
+    let file = Behaviour::new(100_000);
+    for name in ["a.bin", "b.bin"] {
+        let link = test.server.add(&format!("/{name}"), file.clone());
+        let start = Instant::now();
+        assert_eq!(test.ask(&download(link, None)), Answer::Done);
+        assert!(start.elapsed() < Duration::from_secs(5), "waited for one");
+    }
+    // Nobody answers, and the app quits: both files are still there.
+    let give_up = Instant::now() + PATIENCE;
+    while !(test.file("a.bin").exists() && test.file("b.bin").exists()) {
+        assert!(Instant::now() < give_up, "a question stopped a download");
+        sleep(Duration::from_millis(20));
+    }
+    assert_eq!(test.ask(&Request::Quit), Answer::Quitting);
+    for name in ["a.bin", "b.bin"] {
+        assert!(fs::read(test.file(name)).unwrap() == file.read(0, 100_000));
+    }
 }
 
 /// The bridge with its pipes, as Firefox starts it.
