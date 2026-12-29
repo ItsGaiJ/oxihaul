@@ -5,7 +5,7 @@ A native download manager for Windows, macOS and Linux, written in Rust with a S
 - **Licence:** GPLv3
 - **First release:** Windows 10 and 11, with Firefox
 - **Next release:** macOS and Linux, with Firefox
-- **Status:** stage 1 works on Windows and Linux; the macOS tests still need their first automatic run
+- **Status:** stage 1 is finished on all three systems; stage 2 is next
 - **Last updated:** 29 December 2026
 
 ## 1. Goal
@@ -358,7 +358,7 @@ Stages 1 to 6 are finished and tested on Windows. macOS and Linux only need to b
 
 - [x] Create the workspace, licence file and folder layout from section 3
 - [x] Create the `platform` crate with files for all three systems
-- [ ] Set up automatic builds and tests on Windows, macOS and Linux
+- [x] Set up automatic builds and tests on Windows, macOS and Linux
 - [x] Build the test server
 - [x] Download on one connection
 - [x] Add segments and splitting
