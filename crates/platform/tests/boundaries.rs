@@ -32,7 +32,9 @@ const LIBRARIES: &[&str] = &[
     "notify-rust",
     "global-hotkey",
     "arboard",
+    "windows-registry",
     "windows-sys",
+    "widestring",
     "windows",
     "libc",
 ];

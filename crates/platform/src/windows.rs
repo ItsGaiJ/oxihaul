@@ -1,21 +1,168 @@
+use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::FileExt;
-use std::os::windows::io::AsRawHandle;
-use std::path::Path;
-use std::ptr::null_mut;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::ptr::{null_mut, slice_from_raw_parts};
 use std::thread;
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+use auto_launch::{AutoLaunch, AutoLaunchBuilder, WindowsEnableMode};
+use interprocess::local_socket::ListenerOptions;
+use interprocess::os::windows::local_socket::ListenerOptionsExt;
+use interprocess::os::windows::security_descriptor::SecurityDescriptor;
+use notify_rust::Notification;
+use widestring::U16CString;
+use windows_registry::CURRENT_USER;
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, LocalFree};
+use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, GetDiskFreeSpaceExW, GetFileInformationByHandle,
     MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{FILE_SET_SPARSE_BUFFER, FSCTL_SET_SPARSE};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+use crate::Error;
+
+const NAME: &str = "Oxihaul";
+/// Windows shows this app's notifications under the name registered for it.
+const APP_ID: &str = "ItsGaiJ.Oxihaul";
+const APP_IDS: &str = r"Software\Classes\AppUserModelId";
+
+pub fn autostart() -> Result<bool, Error> {
+    launcher(NAME)?.is_enabled().map_err(launch_error)
+}
+
+pub fn set_autostart(on: bool) -> Result<(), Error> {
+    let launcher = launcher(NAME)?;
+    if on {
+        launcher.enable()
+    } else {
+        launcher.disable()
+    }
+    .map_err(launch_error)
+}
+
+fn launcher(name: &str) -> Result<AutoLaunch, Error> {
+    let program = env::current_exe()?;
+    let program = program
+        .to_str()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidFilename))?;
+    AutoLaunchBuilder::new()
+        .set_app_name(name)
+        .set_app_path(program)
+        .set_args(&["--tray"])
+        .set_windows_enable_mode(WindowsEnableMode::CurrentUser)
+        .build()
+        .map_err(launch_error)
+}
+
+fn launch_error(error: auto_launch::Error) -> Error {
+    io::Error::other(error).into()
+}
+
+pub fn set_up_notifications(icon: &Path) -> Result<(), Error> {
+    let key = CURRENT_USER
+        .create(format!(r"{APP_IDS}\{APP_ID}"))
+        .map_err(io::Error::from)?;
+    key.set_string("DisplayName", NAME)
+        .and_then(|()| key.set_string("IconUri", icon.to_string_lossy()))
+        .map_err(io::Error::from)?;
+    Ok(())
+}
+
+pub fn notify(title: &str, text: &str) -> Result<(), Error> {
+    Notification::new()
+        .app_id(APP_ID)
+        .summary(title)
+        // The body comes after the subtitle, which would leave an empty line.
+        .subtitle(text)
+        .show()
+        .map(drop)
+        .map_err(|error| io::Error::other(error).into())
+}
+
+pub fn open_file(path: &Path) -> io::Result<()> {
+    explorer(&format!("\"{}\"", path.display()))
+}
+
+pub fn show_in_folder(path: &Path) -> io::Result<()> {
+    explorer(&format!("/select,\"{}\"", path.display()))
+}
+
+/// Explorer applies the usual safety checks to files from the internet. It has
+/// its own rules for quotes, and a Windows path never contains one.
+fn explorer(argument: &str) -> io::Result<()> {
+    // With its full path, so a file named explorer.exe next to Oxihaul isn't run.
+    let windows = env::var_os("SystemRoot").ok_or(io::ErrorKind::NotFound)?;
+    Command::new(Path::new(&windows).join("explorer.exe"))
+        .raw_arg(argument)
+        .spawn()
+        .map(drop)
+}
+
+pub fn channel_path(name: &str) -> io::Result<PathBuf> {
+    Ok(PathBuf::from(format!(r"\\.\pipe\oxihaul-{name}")))
+}
+
+/// Lets only the current user open the pipe. By default, everyone can read it.
+pub fn private(options: ListenerOptions<'_>) -> io::Result<ListenerOptions<'_>> {
+    let rules =
+        U16CString::from_str(format!("D:P(A;;GA;;;{})", user_sid()?)).map_err(io::Error::other)?;
+    Ok(options.security_descriptor(SecurityDescriptor::deserialize(&rules)?))
+}
+
+/// The current user as Windows writes it, such as `S-1-5-21-…-1001`.
+fn user_sid() -> io::Result<String> {
+    let mut token = null_mut();
+    // SAFETY: `token` is valid for writing.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call succeeded, so this is an open handle that nobody else closes.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    // The largest SID takes 68 bytes. As u64, so the address suits a TOKEN_USER.
+    let mut buffer = [0u64; 32];
+    let mut length = 0;
+    // SAFETY: the handle is open and `buffer` has the given size.
+    let read = unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            size_of_val(&buffer) as u32,
+            &mut length,
+        )
+    };
+    if read == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut text = null_mut();
+    // SAFETY: Windows filled the buffer with a TOKEN_USER, whose SID points into
+    // the same buffer.
+    if unsafe {
+        let user = &*buffer.as_ptr().cast::<TOKEN_USER>();
+        ConvertSidToStringSidW(user.User.Sid, &mut text)
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: on success, `text` is a string that ends in a zero and is ours to free.
+    unsafe {
+        let length = (0..).take_while(|&at| *text.add(at) != 0).count();
+        let sid = String::from_utf16_lossy(&*slice_from_raw_parts(text, length));
+        LocalFree(text.cast());
+        Ok(sid)
+    }
+}
 
 pub fn reserve(file: &File, path: &Path, size: u64) -> io::Result<()> {
     if let Some(folder) = path.parent()
@@ -143,6 +290,24 @@ fn wide(path: &Path) -> io::Result<Vec<u16>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn starting_at_login_can_be_turned_on_and_off() {
+        // Its own name, so the real setting stays as it is.
+        let launcher = launcher("Oxihaul test").unwrap();
+        launcher.disable().unwrap();
+        assert!(!launcher.is_enabled().unwrap());
+        launcher.enable().unwrap();
+        let command = CURRENT_USER
+            .open(r"Software\Microsoft\Windows\CurrentVersion\Run")
+            .and_then(|key| key.get_string("Oxihaul test"));
+        let enabled = launcher.is_enabled();
+        launcher.disable().unwrap();
+        assert!(enabled.unwrap());
+        assert!(!launcher.is_enabled().unwrap());
+        let command = command.unwrap();
+        assert!(command.ends_with(" --tray"), "{command}");
+    }
 
     #[test]
     fn mark_uses_the_internet_zone() {

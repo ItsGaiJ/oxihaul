@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use directories::{ProjectDirs, UserDirs};
 
+mod channel;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -23,6 +24,8 @@ use linux as system;
 use macos as system;
 #[cfg(windows)]
 use windows as system;
+
+pub use channel::{Listener, Stream, connect, listen};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -49,6 +52,40 @@ pub fn downloads_dir() -> Result<PathBuf, Error> {
         Some(folder) => folder.to_path_buf(),
         None => dirs.home_dir().join("Downloads"),
     })
+}
+
+/// Whether Oxihaul starts when the user logs in.
+pub fn autostart() -> Result<bool, Error> {
+    system::autostart()
+}
+
+/// Makes this program start with `--tray` when the user logs in, or stops that.
+pub fn set_autostart(on: bool) -> Result<(), Error> {
+    system::set_autostart(on)
+}
+
+/// Gives notifications Oxihaul's name and icon. Call it once, before [`notify`].
+pub fn set_up_notifications(icon: &Path) -> Result<(), Error> {
+    system::set_up_notifications(icon)
+}
+
+/// Shows a notification. The text may come from outside: it is never read as
+/// markup.
+pub fn notify(title: &str, text: &str) -> Result<(), Error> {
+    system::notify(title, text)
+}
+
+/// Opens a file the way a double-click would. Only for a file the user chose
+/// to open.
+pub fn open_file(path: &Path) -> io::Result<()> {
+    path.metadata()?;
+    system::open_file(path)
+}
+
+/// Opens the folder of a file, and selects the file where that's possible.
+pub fn show_in_folder(path: &Path) -> io::Result<()> {
+    path.metadata()?;
+    system::show_in_folder(path)
 }
 
 /// Gives a new file its full size, so segments can be written in any order.
@@ -106,6 +143,15 @@ mod tests {
     fn standard_folders_are_absolute() {
         assert!(data_dir().unwrap().is_absolute());
         assert!(downloads_dir().unwrap().is_absolute());
+    }
+
+    #[test]
+    fn a_missing_file_cannot_be_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        for result in [open_file(&path), show_in_folder(&path)] {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+        }
     }
 
     #[test]

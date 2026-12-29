@@ -4,7 +4,19 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 
 use crate::unix;
-pub use crate::unix::{disk_id, write_all_at};
+pub use crate::unix::{
+    autostart, channel_path, disk_id, notify, private, set_autostart, set_up_notifications,
+    write_all_at,
+};
+
+pub fn open_file(path: &Path) -> io::Result<()> {
+    unix::launch("xdg-open", &[], path)
+}
+
+/// Not every file manager can select a file, so this only opens the folder.
+pub fn show_in_folder(path: &Path) -> io::Result<()> {
+    unix::launch("xdg-open", &[], path.parent().unwrap_or(path))
+}
 
 pub fn reserve(file: &File, _path: &Path, size: u64) -> io::Result<()> {
     if size > 0 {

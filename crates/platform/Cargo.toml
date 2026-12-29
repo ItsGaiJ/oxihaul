@@ -9,10 +9,22 @@ publish.workspace = true
 
 [dependencies]
 directories = "6.0"
+interprocess = "2.4.11"
 thiserror.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl"] }
+auto-launch = "0.6.1"
+notify-rust = "4.19.1"
+windows-registry = "0.101"
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_IO",
+  "Win32_System_Ioctl",
+  "Win32_System_Threading",
+] }
+widestring = "1.2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
