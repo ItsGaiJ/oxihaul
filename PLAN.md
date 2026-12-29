@@ -2,7 +2,7 @@
 
 A native download manager for Windows, macOS and Linux, written in Rust with a Slint interface.
 
-- **Licence:** GPLv3
+- **Licence:** GPLv3 or later
 - **First release:** Windows 10 and 11, with Firefox
 - **Next release:** macOS and Linux, with Firefox
 - **Status:** stage 1 is finished on all three systems; stage 2 is next
@@ -484,7 +484,7 @@ Users are responsible for having the right to download what they choose. Some si
 
 ## 13. Licensing
 
-- Oxihaul is GPLv3.
+- Oxihaul is GPLv3 or later, like Okhre Stack, so code can move between the two.
 - `slint` is used under its GPLv3 option.
 - The other main libraries have permissive licences that work with GPLv3.
 - Code borrowed from MIT projects must keep its copyright notice.
@@ -492,7 +492,7 @@ Users are responsible for having the right to download what they choose. Some si
 
 ## 14. Still to decide
 
-- [ ] "GPLv3 only" or "GPLv3 or later" (match your other tool)
+- [x] "GPLv3 only" or "GPLv3 or later" (match your other tool): **GPLv3 or later**
 - [ ] Reuse the theme or structure of your existing Slint tool?
 - [ ] Trademark and web domain check for the name before going public
 - [ ] Before stage 7: pay for an Apple developer account to sign the macOS app, or ship it unsigned?
