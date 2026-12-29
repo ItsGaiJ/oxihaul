@@ -362,12 +362,7 @@ impl Job {
         };
         let name = match &self.download.wanted_name {
             Some(name) => name.clone(),
-            None => {
-                let disposition = headers.get(reqwest::header::CONTENT_DISPOSITION);
-                // After a redirect, the last link usually has the real name.
-                let link = response.as_ref().map_or(&url, Response::url);
-                names::from_response(disposition.map(|value| value.as_bytes()), link)
-            }
+            None => http::file_name(response.as_ref(), &url),
         };
         let segments = Segments::new(size);
         let file = self.create(name, meta, &segments).await?;

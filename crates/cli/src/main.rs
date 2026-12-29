@@ -52,7 +52,7 @@ enum Command {
 struct Add {
     #[arg(required = true, value_name = "LINK")]
     links: Vec<String>,
-    /// Folder for the files, instead of your download folder
+    /// Folder for the files, instead of the one in the settings
     #[arg(short, long, value_name = "FOLDER")]
     dir: Option<PathBuf>,
     /// File name, for a single link
@@ -167,7 +167,10 @@ async fn add(engine: &Engine, options: Add) -> Result<bool> {
     }
     let folder = match options.dir {
         Some(folder) => folder,
-        None => oxihaul_platform::downloads_dir()?,
+        None => match engine.settings().await?.folder {
+            Some(folder) => folder,
+            None => oxihaul_platform::downloads_dir()?,
+        },
     };
     let mut ids = Vec::new();
     for link in options.links {

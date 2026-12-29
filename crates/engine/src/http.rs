@@ -4,12 +4,12 @@ use std::error::Error as _;
 use std::time::{Duration, SystemTime};
 
 use reqwest::header::{
-    ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, ETAG, HeaderMap, HeaderName, IF_RANGE,
-    LAST_MODIFIED, RANGE, REFERER, RETRY_AFTER,
+    ACCEPT_ENCODING, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, ETAG, HeaderMap,
+    HeaderName, IF_RANGE, LAST_MODIFIED, RANGE, REFERER, RETRY_AFTER,
 };
 use reqwest::{Client, Response, StatusCode, Url};
 
-use crate::Error;
+use crate::{Error, names};
 
 const USER_AGENT: &str = concat!("Oxihaul/", env!("CARGO_PKG_VERSION"));
 
@@ -74,6 +74,17 @@ pub enum Refusal {
     Expired(String),
     /// Trying again won't help.
     Final(String),
+}
+
+impl Refusal {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Temporary(message)
+            | Self::Busy { message, .. }
+            | Self::Expired(message)
+            | Self::Final(message) => message,
+        }
+    }
 }
 
 pub async fn ask(
@@ -145,6 +156,14 @@ fn understand(response: Response) -> Result<Answer, Refusal> {
         status if status.is_server_error() => Err(Refusal::Temporary(message)),
         _ => Err(Refusal::Final(message)),
     }
+}
+
+/// The name for a file, from the answer to `asked` or else from the link.
+pub fn file_name(response: Option<&Response>, asked: &Url) -> String {
+    let disposition = response.and_then(|response| response.headers().get(CONTENT_DISPOSITION));
+    // After a redirect, the last link usually has the real name.
+    let link = response.map_or(asked, Response::url);
+    names::from_response(disposition.map(|value| value.as_bytes()), link)
 }
 
 pub fn text(headers: &HeaderMap, name: &HeaderName) -> Option<String> {

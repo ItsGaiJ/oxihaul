@@ -14,6 +14,9 @@ pub enum Error {
     Network(String),
     #[error("only http and https links work")]
     BadLink,
+    /// Why a server didn't give a file, as a sentence.
+    #[error("{0}")]
+    Refused(String),
     #[error("the checksum isn't a SHA-256 or SHA-512 value")]
     BadChecksum,
     #[error("the folder name can't be stored as text")]

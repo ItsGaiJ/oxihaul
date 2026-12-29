@@ -106,6 +106,23 @@ impl NewDownload {
     }
 }
 
+/// What a server says about a link before anything is downloaded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Preview {
+    /// The final name can get a number, if the folder already has this one.
+    pub file_name: String,
+    pub size: Option<u64>,
+}
+
+/// What the user chose for every new download.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Settings {
+    /// Where files go. `None` means the system's own download folder.
+    pub folder: Option<PathBuf>,
+    /// Download new links right away instead of asking first.
+    pub start_without_asking: bool,
+}
+
 /// A download as stored in the database.
 #[derive(Clone, Debug)]
 pub struct Download {

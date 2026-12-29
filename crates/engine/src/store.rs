@@ -13,7 +13,7 @@ use tokio::sync::oneshot;
 
 use crate::names::fold;
 use crate::segments::Saved;
-use crate::{Download, Error, Id, NewDownload, Problem, State};
+use crate::{Download, Error, Id, NewDownload, Problem, Settings, State};
 
 /// How long to wait for other processes that use the database.
 const LONGEST_WAIT: Duration = Duration::from_secs(10);
@@ -73,6 +73,10 @@ CREATE TABLE settings (
     value TEXT NOT NULL
 ) STRICT, WITHOUT ROWID;
 ";
+
+/// Names in the settings table.
+const FOLDER: &str = "folder";
+const START_WITHOUT_ASKING: &str = "start_without_asking";
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 
@@ -383,6 +387,48 @@ impl Store {
         .map(Option::flatten)
     }
 
+    pub async fn settings(&self) -> Result<Settings, Error> {
+        self.run(|db| {
+            let mut settings = Settings::default();
+            let mut query = db.prepare("SELECT name, value FROM settings")?;
+            let mut rows = query.query([])?;
+            while let Some(row) = rows.next()? {
+                let value: String = row.get(1)?;
+                match row.get_ref(0)?.as_str()? {
+                    FOLDER => settings.folder = Some(value.into()),
+                    START_WITHOUT_ASKING => settings.start_without_asking = value == "1",
+                    // From a newer version.
+                    _ => {}
+                }
+            }
+            Ok(settings)
+        })
+        .await
+    }
+
+    pub async fn save_settings(&self, settings: Settings) -> Result<(), Error> {
+        let folder = match settings.folder {
+            Some(folder) => Some(folder.to_str().ok_or(Error::BadFolder)?.to_owned()),
+            None => None,
+        };
+        let start = settings.start_without_asking.then(|| "1".to_owned());
+        self.run(move |db| {
+            let change = db.transaction()?;
+            for (name, value) in [(FOLDER, folder), (START_WITHOUT_ASKING, start)] {
+                match value {
+                    Some(value) => change.execute(
+                        "INSERT INTO settings (name, value) VALUES (?1, ?2)
+                         ON CONFLICT (name) DO UPDATE SET value = ?2",
+                        [name, &value],
+                    )?,
+                    None => change.execute("DELETE FROM settings WHERE name = ?1", [name])?,
+                };
+            }
+            change.commit()
+        })
+        .await
+    }
+
     pub async fn set_site_connections(&self, site: String, most: Option<u32>) -> Result<(), Error> {
         self.run(move |db| {
             db.execute(
@@ -563,6 +609,24 @@ mod tests {
         store.delete(id).await.unwrap();
         assert!(store.segments(id).await.unwrap().is_empty());
         assert!(matches!(store.get(id).await, Err(Error::NoSuchDownload(_))));
+    }
+
+    #[tokio::test]
+    async fn remembers_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let chosen = Settings {
+            folder: Some(dir.path().join("é, 1")),
+            start_without_asking: true,
+        };
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.settings().await.unwrap(), Settings::default());
+        store.save_settings(chosen.clone()).await.unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.settings().await.unwrap(), chosen);
+        store.save_settings(Settings::default()).await.unwrap();
+        assert_eq!(store.settings().await.unwrap(), Settings::default());
     }
 
     #[tokio::test]

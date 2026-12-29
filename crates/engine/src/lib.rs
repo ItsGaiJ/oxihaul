@@ -22,8 +22,9 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 pub use error::Error;
-pub use model::{Checksum, Download, Id, NewDownload, Problem, Progress, State};
+pub use model::{Checksum, Download, Id, NewDownload, Preview, Problem, Progress, Settings, State};
 
+use http::{Answer, Question};
 use job::{Active, Control, Job};
 use limiter::Limiter;
 use lock::Lock;
@@ -116,6 +117,42 @@ impl Engine {
             locks,
             config,
         })))
+    }
+
+    /// Asks the server for a file's name and size, without downloading it.
+    pub async fn look(&self, url: &str) -> Result<Preview, Error> {
+        let url = http::parse_link(url)?;
+        // The same question a download asks first, so the answer is the same.
+        let question = Question {
+            url: url.clone(),
+            page_url: None,
+            range: Some((0, None)),
+            if_range: None,
+        };
+        let config = &self.0.config;
+        let limit = config.connect_timeout + config.read_timeout;
+        let answer = http::ask(&self.0.client, question, limit)
+            .await
+            .map_err(|refusal| Error::Refused(refusal.into_message()))?;
+        let (response, size) = match answer {
+            Answer::Part {
+                response, total, ..
+            } => (Some(response), total),
+            Answer::Whole { response, size } => (Some(response), size),
+            Answer::OutOfRange { total } => (None, total),
+        };
+        Ok(Preview {
+            file_name: http::file_name(response.as_ref(), &url),
+            size,
+        })
+    }
+
+    pub async fn settings(&self) -> Result<Settings, Error> {
+        self.0.store.settings().await
+    }
+
+    pub async fn save_settings(&self, settings: Settings) -> Result<(), Error> {
+        self.0.store.save_settings(settings).await
     }
 
     /// Adds a download to the list without starting it.

@@ -116,6 +116,32 @@ async fn one_connection() {
 }
 
 #[tokio::test]
+async fn looks_without_downloading() {
+    let test = Setup::new().await;
+    let file = Behaviour {
+        content_disposition: Some("attachment; filename=\"real name.zip\"".into()),
+        ..Behaviour::new(50 * MB)
+    };
+    let preview = test.engine.look(&test.server.add("/a", file)).await;
+    let preview = preview.unwrap();
+    assert_eq!(preview.file_name, "real name.zip");
+    assert_eq!(preview.size, Some(50 * MB));
+    assert!(test.engine.list().await.unwrap().is_empty());
+
+    let gone = Behaviour {
+        expired: Some(404),
+        ..Behaviour::new(1)
+    };
+    let error = test.engine.look(&test.server.add("/b", gone)).await;
+    let error = error.unwrap_err().to_string();
+    assert_eq!(error, "The server answered 404 Not Found.");
+    assert!(matches!(
+        test.engine.look("file:///a").await,
+        Err(Error::BadLink)
+    ));
+}
+
+#[tokio::test]
 async fn several_connections() {
     let test = Setup::new().await;
     let file = Behaviour {
