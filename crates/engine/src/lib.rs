@@ -22,7 +22,9 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 pub use error::Error;
-pub use model::{Checksum, Download, Id, NewDownload, Preview, Problem, Progress, Settings, State};
+pub use model::{
+    Appearance, Checksum, Download, Id, NewDownload, Preview, Problem, Progress, Settings, State,
+};
 
 use http::{Answer, Question};
 use job::{Active, Control, Job};

@@ -13,7 +13,7 @@ use tokio::sync::oneshot;
 
 use crate::names::fold;
 use crate::segments::Saved;
-use crate::{Download, Error, Id, NewDownload, Problem, Settings, State};
+use crate::{Appearance, Download, Error, Id, NewDownload, Problem, Settings, State};
 
 /// How long to wait for other processes that use the database.
 const LONGEST_WAIT: Duration = Duration::from_secs(10);
@@ -77,6 +77,7 @@ CREATE TABLE settings (
 /// Names in the settings table.
 const FOLDER: &str = "folder";
 const START_WITHOUT_ASKING: &str = "start_without_asking";
+const APPEARANCE: &str = "appearance";
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 
@@ -397,6 +398,9 @@ impl Store {
                 match row.get_ref(0)?.as_str()? {
                     FOLDER => settings.folder = Some(value.into()),
                     START_WITHOUT_ASKING => settings.start_without_asking = value == "1",
+                    APPEARANCE => {
+                        settings.appearance = Appearance::parse(&value).unwrap_or_default();
+                    }
                     // From a newer version.
                     _ => {}
                 }
@@ -412,9 +416,16 @@ impl Store {
             None => None,
         };
         let start = settings.start_without_asking.then(|| "1".to_owned());
+        let appearance = Some(settings.appearance)
+            .filter(|chosen| *chosen != Appearance::default())
+            .map(|chosen| chosen.as_str().to_owned());
         self.run(move |db| {
             let change = db.transaction()?;
-            for (name, value) in [(FOLDER, folder), (START_WITHOUT_ASKING, start)] {
+            for (name, value) in [
+                (FOLDER, folder),
+                (START_WITHOUT_ASKING, start),
+                (APPEARANCE, appearance),
+            ] {
                 match value {
                     Some(value) => change.execute(
                         "INSERT INTO settings (name, value) VALUES (?1, ?2)
@@ -618,6 +629,7 @@ mod tests {
         let chosen = Settings {
             folder: Some(dir.path().join("é, 1")),
             start_without_asking: true,
+            appearance: Appearance::Dark,
         };
         let store = Store::open(&path).unwrap();
         assert_eq!(store.settings().await.unwrap(), Settings::default());

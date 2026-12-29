@@ -114,13 +114,26 @@ pub struct Preview {
     pub size: Option<u64>,
 }
 
-/// What the user chose for every new download.
+stored_enum! {
+    /// Which colours the windows have.
+    #[derive(Default)]
+    Appearance {
+        /// Whatever the rest of the system uses.
+        #[default]
+        System = "system",
+        Light = "light",
+        Dark = "dark",
+    }
+}
+
+/// What the user chose in the settings.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Settings {
     /// Where files go. `None` means the system's own download folder.
     pub folder: Option<PathBuf>,
     /// Download new links right away instead of asking first.
     pub start_without_asking: bool,
+    pub appearance: Appearance,
 }
 
 /// A download as stored in the database.
@@ -247,6 +260,9 @@ mod tests {
     fn stored_names_can_be_read_back() {
         for &state in State::ALL {
             assert_eq!(State::parse(state.as_str()), Some(state));
+        }
+        for &appearance in Appearance::ALL {
+            assert_eq!(Appearance::parse(appearance.as_str()), Some(appearance));
         }
         for &problem in Problem::ALL {
             assert_eq!(Problem::parse(problem.as_str()), Some(problem));
