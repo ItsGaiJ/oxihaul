@@ -6,14 +6,17 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, TransactionBehavior, params};
 use tokio::sync::oneshot;
 
 use crate::names::fold;
 use crate::segments::Saved;
 use crate::{Download, Error, Id, NewDownload, Problem, State};
+
+/// How long to wait for other processes that use the database.
+const LONGEST_WAIT: Duration = Duration::from_secs(10);
 
 /// Raise this and add a migration when a table changes.
 const SCHEMA_VERSION: i64 = 1;
@@ -403,9 +406,26 @@ impl Drop for Store {
     }
 }
 
+/// Switches to the write-ahead log. SQLite doesn't wait here by itself when
+/// another process is creating the same database, so try again.
+fn use_wal(db: &Connection) -> rusqlite::Result<()> {
+    let give_up = Instant::now() + LONGEST_WAIT;
+    loop {
+        match db.pragma_update(None, "journal_mode", "WAL") {
+            Err(error)
+                if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
+                    && Instant::now() < give_up =>
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
 fn prepare(db: &mut Connection) -> Result<(), Error> {
-    db.busy_timeout(Duration::from_secs(10))?;
-    db.pragma_update(None, "journal_mode", "WAL")?;
+    db.busy_timeout(LONGEST_WAIT)?;
+    use_wal(db)?;
     // Survive power cuts, not just crashes.
     db.pragma_update(None, "synchronous", "FULL")?;
     db.pragma_update(None, "foreign_keys", true)?;
@@ -560,6 +580,25 @@ mod tests {
             results.push(begun.unwrap());
         }
         assert_eq!(results, [true, false]);
+    }
+
+    /// As when the app and the command line start together for the first time.
+    #[test]
+    fn several_processes_can_create_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..25 {
+            let path = dir.path().join(format!("{round}.db"));
+            let together = std::sync::Barrier::new(4);
+            thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        together.wait();
+                        let opened = Store::open(&path);
+                        assert!(opened.is_ok(), "round {round}: {opened:?}");
+                    });
+                }
+            });
+        }
     }
 
     #[test]

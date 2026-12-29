@@ -2,7 +2,6 @@
 
 mod common;
 
-use std::process::Stdio;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -48,15 +47,23 @@ async fn pause_from_another_window_and_resume() {
     };
     let link = server.add("/a.bin", file.clone());
     let folder = place.files();
+    std::fs::create_dir_all(place.data_dir()).unwrap();
+    let log = place.data_dir().join("add.log");
+    let output = std::fs::File::create(&log).unwrap();
     let mut child = place
         .command(&["add", &link, "--dir", folder.to_str().unwrap()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(output.try_clone().unwrap())
+        .stderr(output)
         .spawn()
         .unwrap();
     let give_up = Instant::now() + Duration::from_secs(20);
     while !place.run(&["list"]).1.contains("Downloading") {
-        assert!(Instant::now() < give_up, "the download never started");
+        let stopped = child.try_wait().unwrap().is_some();
+        assert!(
+            !stopped && Instant::now() < give_up,
+            "the download never started: {}",
+            std::fs::read_to_string(&log).unwrap()
+        );
         sleep(Duration::from_millis(100));
     }
     let (worked, output) = place.run(&["resume", "1"]);
