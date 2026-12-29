@@ -1,0 +1,16 @@
+[package]
+name = "oxihaul-test-server"
+description = "A download server that misbehaves on purpose"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+
+[lints]
+workspace = true

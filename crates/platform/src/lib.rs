@@ -1,0 +1,187 @@
+//! Everything that differs between Windows, macOS and Linux.
+//!
+//! Other crates call these functions and never ask which system they run on.
+
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use directories::{ProjectDirs, UserDirs};
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(target_os = "linux")]
+use linux as system;
+#[cfg(target_os = "macos")]
+use macos as system;
+#[cfg(windows)]
+use windows as system;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// The feature doesn't exist on this system, or not yet.
+    #[error("{0} isn't supported on this system")]
+    Unsupported(&'static str),
+    #[error("the user's home folder can't be found")]
+    NoHomeFolder,
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+/// Folder for the database and other app data. It may not exist yet.
+pub fn data_dir() -> Result<PathBuf, Error> {
+    ProjectDirs::from("", "", "Oxihaul")
+        .map(|dirs| dirs.data_dir().to_path_buf())
+        .ok_or(Error::NoHomeFolder)
+}
+
+/// The user's normal download folder.
+pub fn downloads_dir() -> Result<PathBuf, Error> {
+    let dirs = UserDirs::new().ok_or(Error::NoHomeFolder)?;
+    Ok(match dirs.download_dir() {
+        Some(folder) => folder.to_path_buf(),
+        None => dirs.home_dir().join("Downloads"),
+    })
+}
+
+/// Gives a new file its full size, so segments can be written in any order.
+///
+/// Fails with [`io::ErrorKind::StorageFull`] if the disk doesn't have the room.
+/// macOS and Linux hold the space for the file. Windows only checks that it is
+/// free: holding it would make Windows fill the file with zeros up to the first
+/// segment written near its end, which takes minutes for a large file.
+pub fn reserve(file: &File, path: &Path, size: u64) -> io::Result<()> {
+    system::reserve(file, path, size)
+}
+
+/// Turns a completely written file from [`reserve`] into an ordinary one.
+pub fn settle(file: &File) -> io::Result<()> {
+    system::settle(file)
+}
+
+/// Writes all of `data` at `offset`. Several threads may write at once.
+pub fn write_all_at(file: &File, data: &[u8], offset: u64) -> io::Result<()> {
+    system::write_all_at(file, data, offset)
+}
+
+/// Renames a file within one disk. Never replaces an existing file: that fails
+/// with [`io::ErrorKind::AlreadyExists`].
+pub fn move_new(from: &Path, to: &Path) -> io::Result<()> {
+    system::move_new(from, to)
+}
+
+/// Marks a file as coming from the internet, so the system's own safety checks
+/// apply to it. Linux has no such mark, so nothing happens there.
+pub fn mark_downloaded(path: &Path) -> io::Result<()> {
+    system::mark_downloaded(path)
+}
+
+/// A number shared by all files on the same disk.
+pub fn disk_id(file: &File) -> io::Result<u64> {
+    system::disk_id(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn open(path: &Path) -> File {
+        File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .unwrap()
+    }
+
+    #[test]
+    fn standard_folders_are_absolute() {
+        assert!(data_dir().unwrap().is_absolute());
+        assert!(downloads_dir().unwrap().is_absolute());
+    }
+
+    #[test]
+    fn reserved_files_can_be_written_in_any_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.part");
+        let file = open(&path);
+        reserve(&file, &path, 300_000).unwrap();
+        write_all_at(&file, b"end", 299_997).unwrap();
+        write_all_at(&file, b"start", 0).unwrap();
+        settle(&file).unwrap();
+        let data = fs::read(&path).unwrap();
+        assert_eq!(data.len(), 300_000);
+        assert!(data.starts_with(b"start\0"));
+        assert!(data.ends_with(b"\0end"));
+    }
+
+    #[test]
+    fn reserving_more_than_the_disk_holds_says_the_disk_is_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.part");
+        let file = open(&path);
+        // 2 PiB: more than a test machine has, less than file systems allow.
+        let error = reserve(&file, &path, 1 << 51).unwrap_err();
+        assert!(
+            matches!(
+                error.kind(),
+                io::ErrorKind::StorageFull | io::ErrorKind::FileTooLarge
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn moving_never_replaces_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("a.part"), dir.path().join("a"));
+        fs::write(&from, "new").unwrap();
+        fs::write(&to, "old").unwrap();
+        let error = move_new(&from, &to).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&to).unwrap(), b"old");
+        assert_eq!(fs::read(&from).unwrap(), b"new");
+
+        fs::remove_file(&to).unwrap();
+        move_new(&from, &to).unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"new");
+        assert!(!from.exists());
+    }
+
+    #[test]
+    fn moving_handles_long_paths_and_unusual_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let deep = dir.path().join("d".repeat(100)).join("e".repeat(100));
+        fs::create_dir_all(&deep).unwrap();
+        let (from, to) = (deep.join("é 日本 #1.part"), deep.join("é 日本 #1"));
+        fs::write(&from, "x").unwrap();
+        move_new(&from, &to).unwrap();
+        assert!(to.exists());
+    }
+
+    #[test]
+    fn marking_leaves_the_contents_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.bin");
+        fs::write(&path, "data").unwrap();
+        mark_downloaded(&path).unwrap();
+        mark_downloaded(&path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"data");
+    }
+
+    #[test]
+    fn files_in_one_folder_share_a_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = open(&dir.path().join("a"));
+        let b = open(&dir.path().join("b"));
+        assert_eq!(disk_id(&a).unwrap(), disk_id(&b).unwrap());
+    }
+}

@@ -1,0 +1,45 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "tests/server"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "GPL-3.0-only"
+publish = false
+
+[workspace.dependencies]
+oxihaul-engine = { path = "crates/engine" }
+oxihaul-platform = { path = "crates/platform" }
+oxihaul-test-server = { path = "tests/server" }
+
+clap = { version = "4.6", features = ["derive", "env"] }
+fastrand = "2.5"
+httpdate = "1.0"
+percent-encoding = "2.3"
+# No HTTP/2 feature: segments need one connection each.
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "system-proxy"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+sha2 = "0.11"
+tempfile = "3.27"
+thiserror = "2.0"
+tokio = "1.55"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+
+# Line numbers in crash reports are enough, and the build folder stays small.
+[profile.dev]
+debug = "line-tables-only"
+
+# The test server makes and checksums a lot of data.
+[profile.dev.package.oxihaul-test-server]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3

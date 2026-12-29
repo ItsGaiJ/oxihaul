@@ -1,0 +1,741 @@
+//! Downloads from a server that misbehaves on purpose.
+
+use std::fs;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use oxihaul_engine::{Config, Engine, Error, Id, NewDownload, Problem, Progress, Running, State};
+use oxihaul_test_server::{Behaviour, TestServer};
+use tempfile::TempDir;
+
+const MB: u64 = 1_000_000;
+
+struct Setup {
+    server: TestServer,
+    engine: Engine,
+    config: Config,
+    files: PathBuf,
+    _dir: TempDir,
+}
+
+impl Setup {
+    async fn new() -> Self {
+        Self::with(|_| {}).await
+    }
+
+    async fn with(change: impl FnOnce(&mut Config)) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::new(dir.path().join("data"));
+        config.retry_delay = Duration::from_millis(20);
+        change(&mut config);
+        Self {
+            server: TestServer::start().await,
+            engine: Engine::open(config.clone()).unwrap(),
+            config,
+            files: dir.path().join("files"),
+            _dir: dir,
+        }
+    }
+
+    fn new_download(&self, path: &str, file: &Behaviour) -> NewDownload {
+        NewDownload::new(self.server.add(path, file.clone()), &self.files)
+    }
+
+    async fn begin(&self, new: NewDownload) -> Running {
+        let id = self.engine.add(new).await.unwrap();
+        self.engine.start(id).await.unwrap()
+    }
+
+    /// Downloads a file and waits for the end.
+    async fn get(&self, path: &str, file: &Behaviour) -> (Id, Progress) {
+        let running = self.begin(self.new_download(path, file)).await;
+        (running.id, running.ended().await)
+    }
+
+    async fn resume(&self, id: Id) -> Progress {
+        self.engine.start(id).await.unwrap().ended().await
+    }
+
+    /// Downloads part of a slow file and pauses.
+    async fn partial(&self, path: &str, file: &Behaviour) -> Id {
+        let slow = Behaviour {
+            speed: Some(MB / 2),
+            ..file.clone()
+        };
+        let running = self.begin(self.new_download(path, &slow)).await;
+        let enough = |now: &Progress| now.received > file.size / 10;
+        running.progress().wait_for(enough).await.unwrap();
+        self.engine.pause(running.id).await.unwrap();
+        self.server.change(path, |file| file.speed = None);
+        assert_eq!(running.ended().await.state, State::Paused);
+        let id = self.engine.list().await.unwrap().last().unwrap().id;
+        assert!(self.engine.get(id).await.unwrap().written > file.size / 10);
+        id
+    }
+
+    fn check(&self, name: &str, file: &Behaviour) {
+        let data = fs::read(self.files.join(name)).unwrap();
+        assert_eq!(data.len() as u64, file.size);
+        assert!(data == file.read(0, data.len()), "{name} is damaged");
+    }
+
+    fn names(&self) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(&self.files)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+fn assert_done(progress: &Progress) {
+    assert_eq!(progress.state, State::Done, "{progress:?}");
+}
+
+fn assert_failed(progress: &Progress, problem: Problem) {
+    assert_eq!(progress.state, State::Failed, "{progress:?}");
+    assert_eq!(progress.problem, Some(problem), "{progress:?}");
+}
+
+#[tokio::test]
+async fn one_connection() {
+    let test = Setup::with(|config| config.connections = 1).await;
+    let file = Behaviour::new(5 * MB + 3);
+    let (id, done) = test.get("/a.bin", &file).await;
+    assert_done(&done);
+    test.check("a.bin", &file);
+    assert_eq!(test.names(), ["a.bin"]);
+    let requests = test.server.stats("/a.bin").requests;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].headers["range"], "bytes=0-");
+    assert_eq!(requests[0].headers["accept-encoding"], "identity");
+    let download = test.engine.get(id).await.unwrap();
+    assert_eq!(download.written, file.size);
+    assert!(download.finished_at.is_some());
+}
+
+#[tokio::test]
+async fn several_connections() {
+    let test = Setup::new().await;
+    let file = Behaviour {
+        speed: Some(2 * MB),
+        ..Behaviour::new(20 * MB + 1)
+    };
+    let start = Instant::now();
+    let (_, done) = test.get("/a.bin", &file).await;
+    assert_done(&done);
+    test.check("a.bin", &file);
+    // One connection would need ten seconds.
+    assert!(start.elapsed() < Duration::from_secs(9));
+    let stats = test.server.stats("/a.bin");
+    assert!(
+        (6..=8).contains(&stats.most_active),
+        "{}",
+        stats.most_active
+    );
+    // Splitting wastes at most a little.
+    assert!(stats.bytes_sent < file.size * 13 / 10);
+    let first = &stats.requests[1].headers;
+    assert_eq!(first["if-range"], "\"v1\"");
+}
+
+#[tokio::test]
+async fn site_rules_limit_connections() {
+    let test = Setup::new().await;
+    let sites = test.engine.set_site_connections("127.0.0.1", Some(2));
+    sites.await.unwrap();
+    let file = Behaviour {
+        speed: Some(5 * MB),
+        ..Behaviour::new(10 * MB)
+    };
+    let (_, done) = test.get("/a.bin", &file).await;
+    assert_done(&done);
+    assert!(test.server.stats("/a.bin").most_active <= 3);
+}
+
+#[tokio::test]
+async fn servers_without_ranges_or_sizes() {
+    let test = Setup::new().await;
+    let whole = Behaviour {
+        ranges: false,
+        ..Behaviour::new(3 * MB)
+    };
+    let hidden = Behaviour {
+        hide_size: true,
+        ..whole.clone()
+    };
+    let no_total = Behaviour {
+        ranges: true,
+        hide_total: true,
+        ..whole.clone()
+    };
+    for (name, file) in [("whole", whole), ("hidden", hidden), ("total", no_total)] {
+        let (id, done) = test.get(&format!("/{name}"), &file).await;
+        assert_done(&done);
+        test.check(name, &file);
+        assert_eq!(test.server.stats(&format!("/{name}")).requests.len(), 1);
+        let download = test.engine.get(id).await.unwrap();
+        assert_eq!(download.size, Some(3 * MB));
+    }
+}
+
+#[tokio::test]
+async fn empty_files() {
+    let test = Setup::new().await;
+    for (name, ranges) in [("with", true), ("without", false)] {
+        let file = Behaviour {
+            ranges,
+            ..Behaviour::new(0)
+        };
+        let (_, done) = test.get(&format!("/{name}"), &file).await;
+        assert_done(&done);
+        test.check(name, &file);
+    }
+}
+
+#[tokio::test]
+async fn dropped_connections_continue_from_the_last_byte() {
+    let test = Setup::new().await;
+    let file = Behaviour {
+        drop_after: Some(700_001),
+        ..Behaviour::new(12 * MB)
+    };
+    let (_, done) = test.get("/a.bin", &file).await;
+    assert_done(&done);
+    test.check("a.bin", &file);
+    let sent = test.server.stats("/a.bin").bytes_sent;
+    assert!(sent < file.size * 13 / 10, "{sent} bytes sent");
+}
+
+#[tokio::test]
+async fn dropped_connections_without_ranges_begin_again() {
+    let test = Setup::new().await;
+    let file = Behaviour {
+        ranges: false,
+        drop_after: Some(MB),
+        drops_left: 3,
+        ..Behaviour::new(3 * MB)
+    };
+    let (_, done) = test.get("/a.bin", &file).await;
+    assert_done(&done);
+    test.check("a.bin", &file);
+
+    // It doesn't try forever.
+    let hopeless = Behaviour {
+        drops_left: u32::MAX,
+        ..file
+    };
+    let (_, failed) = test.get("/b.bin", &hopeless).await;
+    assert_failed(&failed, Problem::Network);
+}
+
+#[tokio::test]
+async fn busy_servers_get_fewer_connections() {
+    let test = Setup::new().await;
+    for (path, status) in [("/a.bin", 429), ("/b.bin", 503)] {
+        let file = Behaviour {
+            max_connections: Some(3),
+            busy_status: status,
+            speed: Some(3 * MB),
+            ..Behaviour::new(8 * MB)
+        };
+        let (_, done) = test.get(path, &file).await;
+        assert_done(&done);
+        test.check(&path[1..], &file);
+        let stats = test.server.stats(path);
+        let refused = stats.requests.iter().filter(|r| r.status == status);
+        assert!((1..=8).contains(&refused.count()));
+    }
+}
+
+#[tokio::test]
+async fn waits_as_long_as_the_server_asks() {
+    let test = Setup::new().await;
+    let file = Behaviour {
+        busy_left: 2,
+        retry_after: Some("1".into()),
+        ..Behaviour::new(MB)
+    };
+    let start = Instant::now();
+    let (_, done) = test.get("/a.bin", &file).await;
+    assert_done(&done);
+    test.check("a.bin", &file);
+    assert!(start.elapsed() >= Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn servers_that_never_answer() {
+    let test = Setup::with(|config| {
+        config.connect_timeout = Duration::from_millis(100);
+        config.read_timeout = Duration::from_millis(200);
+        config.attempts = 2;
+    })
+    .await;
+    let file = Behaviour {
+        silent: true,
+        ..Behaviour::new(MB)
+    };
+    let (id, failed) = test.get("/a.bin", &file).await;
+    assert_failed(&failed, Problem::Network);
+    assert_eq!(test.server.stats("/a.bin").requests.len(), 3);
+    test.server.change("/a.bin", |file| file.silent = false);
+    assert_done(&test.resume(id).await);
+    test.check("a.bin", &file);
+}
+
+#[tokio::test]
+async fn paused_downloads_continue() {
+    let test = Setup::new().await;
+    let file = Behaviour::new(10 * MB);
+    let id = test.partial("/a.bin", &file).await;
+    let before = test.engine.get(id).await.unwrap().written;
+    let sent = test.server.stats("/a.bin").bytes_sent;
+    assert_done(&test.resume(id).await);
+    test.check("a.bin", &file);
+    let sent = test.server.stats("/a.bin").bytes_sent - sent;
+    assert!(
+        sent < file.size - before + 2 * MB,
+        "sent {sent} after {before}"
+    );
+}
+
+#[tokio::test]
+async fn expired_links_can_be_replaced() {
+    let test = Setup::new().await;
+    let file = Behaviour::new(10 * MB);
+    let id = test.partial("/old.bin", &file).await;
+    for status in [401, 403, 404, 410] {
+        test.server
+            .change("/old.bin", |file| file.expired = Some(status));
+        let expired = test.resume(id).await;
+        assert_eq!(expired.state, State::LinkExpired, "{status}: {expired:?}");
+    }
+    let before = test.engine.get(id).await.unwrap().written;
+    assert!(before > MB);
+
+    let link = test.server.add("/new.bin", file.clone());
+    test.engine.replace_link(id, &link).await.unwrap();
+    assert_done(&test.resume(id).await);
+    // The name stays, and only the rest was fetched.
+    test.check("old.bin", &file);
+    let sent = test.server.stats("/new.bin").bytes_sent;
+    assert!(
+        sent < file.size - before + 2 * MB,
+        "sent {sent} after {before}"
+    );
+}
+
+#[tokio::test]
+async fn a_replaced_link_to_another_file_is_refused() {
+    let test = Setup::new().await;
+    let file = Behaviour::new(10 * MB);
+    let id = test.partial("/a.bin", &file).await;
+    let before = test.engine.get(id).await.unwrap().written;
+    let bigger = Behaviour {
+        etag: None,
+        last_modified: None,
+        ..Behaviour::new(10 * MB + 1)
+    };
+    let newer = Behaviour {
+        seed: 2,
+        etag: Some("\"v2\"".into()),
+        ..file.clone()
+    };
+    for (path, other) in [("/bigger", bigger), ("/newer", newer)] {
+        let link = test.server.add(path, other);
+        test.engine.replace_link(id, &link).await.unwrap();
+        assert_failed(&test.resume(id).await, Problem::Changed);
+        assert_eq!(test.engine.get(id).await.unwrap().written, before);
+    }
+    // The right link still works.
+    let link = test.server.url("/a.bin");
+    test.engine.replace_link(id, &link).await.unwrap();
+    assert_done(&test.resume(id).await);
+    test.check("a.bin", &file);
+}
+
+#[tokio::test]
+async fn changed_files_wait_for_permission() {
+    let test = Setup::new().await;
+    let id = test.partial("/a.bin", &Behaviour::new(10 * MB)).await;
+    let new = Behaviour {
+        seed: 2,
+        etag: Some("\"v2\"".into()),
+        ..Behaviour::new(9 * MB)
+    };
+    test.server.add("/a.bin", new.clone());
+    assert_failed(&test.resume(id).await, Problem::Changed);
+    assert_eq!(test.names(), ["a.bin.part"]);
+    test.engine.restart(id).await.unwrap();
+    assert_done(&test.resume(id).await);
+    test.check("a.bin", &new);
+    assert_eq!(test.names(), ["a.bin"]);
+}
+
+#[tokio::test]
+async fn files_that_change_during_the_download_are_never_mixed() {
+    let test = Setup::new().await;
+    let file = Behaviour {
+        speed: Some(MB / 2),
+        drop_after: Some(300_000),
+        ..Behaviour::new(10 * MB)
+    };
+    let running = test.begin(test.new_download("/a.bin", &file)).await;
+    let started = |now: &Progress| now.received > MB / 2;
+    running.progress().wait_for(started).await.unwrap();
+    test.server.change("/a.bin", |file| {
+        file.seed = 2;
+        file.etag = Some("\"v2\"".into());
+    });
+    assert_failed(&running.ended().await, Problem::Changed);
+}
+
+#[tokio::test]
+async fn servers_that_stop_supporting_ranges() {
+    let test = Setup::new().await;
+    let id = test.partial("/a.bin", &Behaviour::new(10 * MB)).await;
+    test.server.change("/a.bin", |file| file.ranges = false);
+    assert_failed(&test.resume(id).await, Problem::Changed);
+}
+
+#[tokio::test]
+async fn warns_when_the_file_cannot_be_compared() {
+    let test = Setup::new().await;
+    let file = Behaviour {
+        etag: None,
+        last_modified: None,
+        ..Behaviour::new(10 * MB)
+    };
+    let id = test.partial("/a.bin", &file).await;
+    assert!(test.engine.get(id).await.unwrap().warning.is_none());
+    let done = test.resume(id).await;
+    assert_done(&done);
+    assert!(done.warning.is_some());
+    test.check("a.bin", &file);
+}
+
+#[tokio::test]
+async fn weak_etags_are_not_trusted() {
+    let test = Setup::new().await;
+    let file = Behaviour {
+        etag: Some("W/\"v1\"".into()),
+        ..Behaviour::new(10 * MB)
+    };
+    let id = test.partial("/a.bin", &file).await;
+    assert_done(&test.resume(id).await);
+    test.check("a.bin", &file);
+    let requests = test.server.stats("/a.bin").requests;
+    let date = file.last_modified.unwrap();
+    assert_eq!(requests.last().unwrap().headers["if-range"], date);
+}
+
+#[tokio::test]
+async fn links_that_work_only_once() {
+    let test = Setup::new().await;
+    let file = Behaviour {
+        requests_left: Some(1),
+        speed: Some(10 * MB),
+        ..Behaviour::new(6 * MB)
+    };
+    let (_, done) = test.get("/a.bin", &file).await;
+    assert_done(&done);
+    test.check("a.bin", &file);
+}
+
+#[tokio::test]
+async fn servers_that_lie_about_the_size() {
+    let test = Setup::with(|config| config.attempts = 2).await;
+    for ranges in [true, false] {
+        let file = Behaviour {
+            claimed_size: Some(3 * MB),
+            ranges,
+            ..Behaviour::new(2 * MB)
+        };
+        let (_, failed) = test.get("/a.bin", &file).await;
+        assert_failed(&failed, Problem::Network);
+        assert!(!test.files.join("a.bin").exists());
+    }
+}
+
+#[tokio::test]
+async fn redirects() {
+    let test = Setup::new().await;
+    let file = Behaviour::new(10 * MB);
+    let target = test.server.add("/real name.bin", file.clone());
+    let redirect = Behaviour {
+        redirect: Some(target.replace(' ', "%20")),
+        ..Behaviour::new(0)
+    };
+    // The test server compares paths as they are sent.
+    test.server.add("/real%20name.bin", file.clone());
+    let (_, done) = test.get("/link", &redirect).await;
+    assert_done(&done);
+    test.check("real name.bin", &file);
+    // Segments go straight to the target.
+    assert_eq!(test.server.stats("/link").requests.len(), 1);
+    assert!(test.server.stats("/real%20name.bin").requests.len() > 1);
+}
+
+#[tokio::test]
+async fn an_expired_redirect_is_asked_for_again() {
+    let test = Setup::with(|config| config.connections = 1).await;
+    let file = Behaviour {
+        drop_after: Some(MB),
+        drops_left: 1,
+        requests_left: Some(1),
+        // Leaves time to change the redirect before the connection drops.
+        speed: Some(MB / 3),
+        ..Behaviour::new(4 * MB)
+    };
+    let first = test.server.add("/first", file.clone());
+    let redirect = Behaviour {
+        redirect: Some(first),
+        ..Behaviour::new(0)
+    };
+    let new = NewDownload {
+        file_name: Some("a.bin".into()),
+        ..test.new_download("/link", &redirect)
+    };
+    let second = test.server.add("/second", Behaviour::new(4 * MB));
+    let running = test.begin(new).await;
+    let started = |now: &Progress| now.received > 0;
+    running.progress().wait_for(started).await.unwrap();
+    test.server
+        .change("/link", |link| link.redirect = Some(second));
+    assert_done(&running.ended().await);
+    test.check("a.bin", &file);
+}
+
+#[tokio::test]
+async fn names_from_the_server_are_made_safe() {
+    let test = Setup::new().await;
+    let header = |value: &str| Behaviour {
+        content_disposition: Some(value.into()),
+        ..Behaviour::new(1000)
+    };
+    for (value, name) in [
+        ("attachment; filename=\"report.pdf\"", "report.pdf"),
+        ("attachment; filename=\"../../evil.sh\"", "evil.sh"),
+        ("attachment; filename=\"CON.txt\"", "_CON.txt"),
+        (
+            "attachment; filename*=UTF-8''%E6%97%A5%E6%9C%AC.zip",
+            "日本.zip",
+        ),
+    ] {
+        let file = header(value);
+        let (_, done) = test.get("/x", &file).await;
+        assert_done(&done);
+        assert_eq!(done.file_name.as_deref(), Some(name));
+        test.check(name, &file);
+    }
+}
+
+#[tokio::test]
+async fn names_already_in_use_get_a_number() {
+    let test = Setup::new().await;
+    fs::create_dir_all(&test.files).unwrap();
+    fs::write(test.files.join("A.BIN"), "mine").unwrap();
+    let file = Behaviour::new(1000);
+    let (_, done) = test.get("/a.bin", &file).await;
+    assert_eq!(done.file_name.as_deref(), Some("a (1).bin"));
+    test.check("a (1).bin", &file);
+    assert_eq!(fs::read(test.files.join("A.BIN")).unwrap(), b"mine");
+}
+
+#[tokio::test]
+async fn a_name_taken_during_the_download_is_left_alone() {
+    let test = Setup::new().await;
+    let file = Behaviour::new(10 * MB);
+    let id = test.partial("/a.bin", &file).await;
+    fs::write(test.files.join("a.bin"), "mine").unwrap();
+    let done = test.resume(id).await;
+    assert_done(&done);
+    assert_eq!(done.file_name.as_deref(), Some("a (1).bin"));
+    test.check("a (1).bin", &file);
+    assert_eq!(fs::read(test.files.join("a.bin")).unwrap(), b"mine");
+}
+
+#[tokio::test]
+async fn many_downloads_with_one_name() {
+    let test = Setup::new().await;
+    let file = Behaviour::new(2 * MB);
+    let new = test.new_download("/a.bin", &file);
+    let mut running = Vec::new();
+    for _ in 0..5 {
+        running.push(test.begin(new.clone()).await);
+    }
+    for download in running {
+        let done = download.ended().await;
+        assert_done(&done);
+        test.check(&done.file_name.unwrap(), &file);
+    }
+    assert_eq!(test.names().len(), 5);
+}
+
+#[tokio::test]
+async fn checksums() {
+    let test = Setup::new().await;
+    let file = Behaviour::new(2 * MB);
+    let right = NewDownload {
+        checksum: Some(file.sha256().parse().unwrap()),
+        ..test.new_download("/a.bin", &file)
+    };
+    assert_done(&test.begin(right).await.ended().await);
+
+    let wrong = NewDownload {
+        checksum: Some("ab".repeat(32).parse().unwrap()),
+        ..test.new_download("/b.bin", &file)
+    };
+    assert_failed(&test.begin(wrong).await.ended().await, Problem::Checksum);
+    assert_eq!(test.names(), ["a.bin", "b.bin.part"]);
+}
+
+#[tokio::test]
+async fn one_download_can_be_limited() {
+    let test = Setup::new().await;
+    let file = Behaviour::new(2 * MB);
+    let limited = NewDownload {
+        speed_limit: Some(MB),
+        ..test.new_download("/a.bin", &file)
+    };
+    let start = Instant::now();
+    assert_done(&test.begin(limited).await.ended().await);
+    let seconds = start.elapsed().as_secs_f64();
+    assert!((1.7..8.0).contains(&seconds), "{seconds}");
+    test.check("a.bin", &file);
+}
+
+#[tokio::test]
+async fn all_downloads_share_the_global_limit() {
+    let test = Setup::with(|config| config.speed_limit = Some(MB)).await;
+    let file = Behaviour::new(MB);
+    let start = Instant::now();
+    let a = test.begin(test.new_download("/a.bin", &file)).await;
+    let b = test.begin(test.new_download("/b.bin", &file)).await;
+    assert_done(&a.ended().await);
+    assert_done(&b.ended().await);
+    let seconds = start.elapsed().as_secs_f64();
+    assert!((1.7..8.0).contains(&seconds), "{seconds}");
+}
+
+#[tokio::test]
+async fn limits_change_while_downloading() {
+    let test = Setup::with(|config| config.speed_limit = Some(1000)).await;
+    let file = Behaviour::new(5 * MB);
+    let running = test.begin(test.new_download("/a.bin", &file)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let start = Instant::now();
+    test.engine.set_speed_limit(None);
+    assert_done(&running.ended().await);
+    assert!(start.elapsed() < Duration::from_secs(10));
+}
+
+#[tokio::test]
+async fn another_process_can_pause_and_see_downloads() {
+    let test = Setup::new().await;
+    let other = Engine::open(test.config.clone()).unwrap();
+    let file = Behaviour {
+        speed: Some(MB / 2),
+        ..Behaviour::new(30 * MB)
+    };
+    let running = test.begin(test.new_download("/a.bin", &file)).await;
+    let started = |now: &Progress| now.received > 0;
+    running.progress().wait_for(started).await.unwrap();
+    let id = running.id;
+
+    assert!(other.list().await.unwrap()[0].state.is_active());
+    assert!(matches!(
+        other.start(id).await,
+        Err(Error::AlreadyRunning(_))
+    ));
+    other.pause(id).await.unwrap();
+    assert_eq!(running.ended().await.state, State::Paused);
+    test.server.change("/a.bin", |file| file.speed = None);
+    assert_done(&other.start(id).await.unwrap().ended().await);
+    test.check("a.bin", &file);
+}
+
+#[tokio::test]
+async fn removing_deletes_unfinished_files_only() {
+    let test = Setup::new().await;
+    let file = Behaviour::new(10 * MB);
+    let slow = Behaviour {
+        speed: Some(MB / 2),
+        ..file.clone()
+    };
+    let running = test.begin(test.new_download("/slow.bin", &slow)).await;
+    let started = |now: &Progress| now.received > 0;
+    running.progress().wait_for(started).await.unwrap();
+    test.engine.remove(running.id, false).await.unwrap();
+    assert!(test.names().is_empty());
+
+    let (kept, _) = test.get("/kept.bin", &file).await;
+    let (deleted, _) = test.get("/deleted.bin", &file).await;
+    test.engine.remove(kept, false).await.unwrap();
+    test.engine.remove(deleted, true).await.unwrap();
+    assert_eq!(test.names(), ["kept.bin"]);
+    assert!(test.engine.list().await.unwrap().is_empty());
+    assert!(matches!(
+        test.engine.start(kept).await,
+        Err(Error::NoSuchDownload(_))
+    ));
+}
+
+/// Changes the database the way a crash at a bad moment would leave it.
+fn edit(test: &Setup, sql: &str) {
+    let path = test.config.data_dir.join("oxihaul.db");
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    db.execute(sql, []).unwrap();
+}
+
+#[tokio::test]
+async fn a_crash_right_after_the_final_rename() {
+    let test = Setup::new().await;
+    for (path, size) in [("/a.bin", MB), ("/empty.bin", 0)] {
+        let file = Behaviour::new(size);
+        let (id, _) = test.get(path, &file).await;
+        edit(&test, "UPDATE downloads SET state = 'finishing'");
+        let requests = test.server.stats(path).requests.len();
+        assert_done(&test.resume(id).await);
+        test.check(&path[1..], &file);
+        assert_eq!(test.server.stats(path).requests.len(), requests);
+        test.engine.remove(id, false).await.unwrap();
+    }
+    assert_eq!(test.names(), ["a.bin", "empty.bin"]);
+}
+
+#[tokio::test]
+async fn missing_or_damaged_progress_is_noticed() {
+    let test = Setup::new().await;
+    let file = Behaviour::new(10 * MB);
+    let id = test.partial("/a.bin", &file).await;
+    let part = test.files.join("a.bin.part");
+    fs::File::options()
+        .write(true)
+        .open(&part)
+        .unwrap()
+        .set_len(1000)
+        .unwrap();
+    assert_failed(&test.resume(id).await, Problem::Damaged);
+    fs::remove_file(&part).unwrap();
+    assert_failed(&test.resume(id).await, Problem::Damaged);
+    edit(
+        &test,
+        "UPDATE segments SET start = start + 1 WHERE start > 0",
+    );
+    assert_failed(&test.resume(id).await, Problem::Damaged);
+    test.engine.restart(id).await.unwrap();
+    assert_done(&test.resume(id).await);
+    test.check("a.bin", &file);
+}
+
+#[tokio::test]
+async fn bad_links_are_refused() {
+    let test = Setup::new().await;
+    for link in ["", "file:///etc/passwd", "ftp://a.test/b", "magnet:?xt=1"] {
+        let new = NewDownload::new(link, &test.files);
+        assert!(matches!(test.engine.add(new).await, Err(Error::BadLink)));
+    }
+}

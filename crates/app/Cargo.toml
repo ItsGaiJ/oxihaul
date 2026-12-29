@@ -1,0 +1,15 @@
+[package]
+name = "oxihaul-app"
+description = "The Oxihaul desktop app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "oxihaul"
+path = "src/main.rs"

@@ -1,0 +1,11 @@
+[package]
+name = "oxihaul-protocol"
+description = "Message types shared by the app, the bridge and the command line"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

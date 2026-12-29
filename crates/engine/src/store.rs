@@ -1,0 +1,576 @@
+//! The database. One thread does all the work, so writes never overlap.
+//!
+//! Other processes may have the same database open. SQLite makes them wait for
+//! each other.
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use tokio::sync::oneshot;
+
+use crate::names::fold;
+use crate::segments::Saved;
+use crate::{Download, Error, Id, NewDownload, Problem, State};
+
+/// Raise this and add a migration when a table changes.
+const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA: &str = "
+CREATE TABLE categories (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    folder TEXT,
+    extensions TEXT NOT NULL DEFAULT ''
+) STRICT;
+
+CREATE TABLE downloads (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    url TEXT NOT NULL,
+    page_url TEXT,
+    folder TEXT NOT NULL,
+    wanted_name TEXT,
+    file_name TEXT,
+    part_name TEXT,
+    size INTEGER,
+    etag TEXT,
+    last_modified TEXT,
+    resumable INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL DEFAULT 'queued',
+    problem TEXT,
+    message TEXT,
+    warning TEXT,
+    checksum TEXT,
+    speed_limit INTEGER,
+    connections INTEGER,
+    pause_requested INTEGER NOT NULL DEFAULT 0,
+    category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL,
+    created_at INTEGER NOT NULL,
+    finished_at INTEGER
+) STRICT;
+
+CREATE TABLE segments (
+    download_id INTEGER NOT NULL REFERENCES downloads(id) ON DELETE CASCADE,
+    start INTEGER NOT NULL,
+    end INTEGER,
+    written INTEGER NOT NULL,
+    PRIMARY KEY (download_id, start)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE site_rules (
+    site TEXT PRIMARY KEY,
+    max_connections INTEGER,
+    never_catch INTEGER NOT NULL DEFAULT 0
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE settings (
+    name TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+) STRICT, WITHOUT ROWID;
+";
+
+type Job = Box<dyn FnOnce(&mut Connection) + Send>;
+
+#[derive(Debug)]
+pub struct Store {
+    jobs: Option<mpsc::Sender<Job>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+/// What the server said about a file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Meta {
+    pub size: Option<u64>,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub resumable: bool,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self, Error> {
+        let mut db = Connection::open(path)?;
+        prepare(&mut db)?;
+        let (jobs, waiting) = mpsc::channel::<Job>();
+        let thread = thread::Builder::new()
+            .name("database".into())
+            .spawn(move || {
+                for job in waiting {
+                    job(&mut db);
+                }
+            })?;
+        Ok(Self {
+            jobs: Some(jobs),
+            thread: Some(thread),
+        })
+    }
+
+    async fn run<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
+    ) -> Result<T, Error> {
+        let (reply, answer) = oneshot::channel();
+        let job: Job = Box::new(move |db| {
+            // Nobody is listening if the caller was cancelled.
+            let _ = reply.send(job(db));
+        });
+        let jobs = self.jobs.as_ref().ok_or(Error::DatabaseStopped)?;
+        jobs.send(job).map_err(|_| Error::DatabaseStopped)?;
+        Ok(answer.await.map_err(|_| Error::DatabaseStopped)??)
+    }
+
+    pub async fn add(&self, new: NewDownload) -> Result<Id, Error> {
+        let folder = new.folder.to_str().ok_or(Error::BadFolder)?.to_owned();
+        self.run(move |db| {
+            db.execute(
+                "INSERT INTO downloads
+                 (url, page_url, folder, wanted_name, checksum, speed_limit, connections, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    new.url,
+                    new.page_url,
+                    folder,
+                    new.file_name,
+                    new.checksum.map(|checksum| checksum.to_string()),
+                    new.speed_limit.map(signed),
+                    new.connections,
+                    now(),
+                ],
+            )?;
+            Ok(db.last_insert_rowid())
+        })
+        .await
+    }
+
+    pub async fn get(&self, id: Id) -> Result<Download, Error> {
+        self.run(move |db| {
+            db.query_row(&select("WHERE id = ?1"), [id], read)
+                .optional()
+        })
+        .await?
+        .ok_or(Error::NoSuchDownload(id))
+    }
+
+    pub async fn list(&self) -> Result<Vec<Download>, Error> {
+        self.run(|db| {
+            db.prepare(&select("ORDER BY id"))?
+                .query_map([], read)?
+                .collect()
+        })
+        .await
+    }
+
+    pub async fn segments(&self, id: Id) -> Result<Vec<Saved>, Error> {
+        self.run(move |db| {
+            db.prepare(
+                "SELECT start, end, written FROM segments WHERE download_id = ?1 ORDER BY start",
+            )?
+            .query_map([id], |row| {
+                Ok(Saved {
+                    start: unsigned(row.get(0)?),
+                    end: row.get::<_, Option<i64>>(1)?.map(unsigned),
+                    written: unsigned(row.get(2)?),
+                })
+            })?
+            .collect()
+        })
+        .await
+    }
+
+    pub async fn set_state(
+        &self,
+        id: Id,
+        state: State,
+        problem: Option<(Problem, String)>,
+    ) -> Result<(), Error> {
+        let (problem, message) = problem.unzip();
+        let finished = (state == State::Done).then(now);
+        self.run(move |db| {
+            // States that pass by themselves aren't worth waiting for the disk.
+            // A power cut may undo them, but not mix up the order of changes.
+            let passing = state.is_active() && state != State::Finishing;
+            let level = if passing { "NORMAL" } else { "FULL" };
+            db.pragma_update(None, "synchronous", level)?;
+            db.execute(
+                "UPDATE downloads SET state = ?2, problem = ?3, message = ?4,
+                 finished_at = ?5 WHERE id = ?1",
+                params![
+                    id,
+                    state.as_str(),
+                    problem.map(Problem::as_str),
+                    message,
+                    finished
+                ],
+            )?;
+            db.pragma_update(None, "synchronous", "FULL")?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Stores what the server said and reserves the name for this download.
+    /// Returns false if another unfinished download has the name.
+    pub async fn begin(
+        &self,
+        id: Id,
+        folder: PathBuf,
+        file_name: String,
+        meta: Meta,
+        segments: Vec<Saved>,
+    ) -> Result<bool, Error> {
+        let folder = folder.to_str().ok_or(Error::BadFolder)?.to_owned();
+        self.run(move |db| {
+            let change = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let part_name = format!("{file_name}.part");
+            let taken: Vec<String> = change
+                .prepare(
+                    "SELECT part_name FROM downloads
+                     WHERE id <> ?1 AND folder = ?2 AND part_name IS NOT NULL AND state <> 'done'",
+                )?
+                .query_map(params![id, folder], |row| row.get(0))?
+                .collect::<Result<_, _>>()?;
+            if taken.iter().any(|name| fold(name) == fold(&part_name)) {
+                return Ok(false);
+            }
+            change.execute(
+                "UPDATE downloads SET file_name = ?2, part_name = ?3, size = ?4, etag = ?5,
+                 last_modified = ?6, resumable = ?7, warning = NULL WHERE id = ?1",
+                params![
+                    id,
+                    file_name,
+                    part_name,
+                    meta.size.map(signed),
+                    meta.etag,
+                    meta.last_modified,
+                    meta.resumable,
+                ],
+            )?;
+            write_segments(&change, id, &segments)?;
+            change.commit()?;
+            Ok(true)
+        })
+        .await
+    }
+
+    /// Records progress. Only call this for bytes already flushed to disk.
+    pub async fn save_progress(&self, id: Id, segments: Vec<Saved>) -> Result<(), Error> {
+        self.run(move |db| {
+            let change = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            write_segments(&change, id, &segments)?;
+            change.commit()
+        })
+        .await
+    }
+
+    pub async fn set_size(&self, id: Id, size: u64) -> Result<(), Error> {
+        self.run(move |db| {
+            db.execute(
+                "UPDATE downloads SET size = ?2 WHERE id = ?1",
+                params![id, signed(size)],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn set_file_name(&self, id: Id, name: String) -> Result<(), Error> {
+        self.run(move |db| {
+            db.execute(
+                "UPDATE downloads SET file_name = ?2 WHERE id = ?1",
+                params![id, name],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn set_warning(&self, id: Id, warning: String) -> Result<(), Error> {
+        self.run(move |db| {
+            db.execute(
+                "UPDATE downloads SET warning = ?2 WHERE id = ?1",
+                params![id, warning],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn set_url(&self, id: Id, url: String) -> Result<(), Error> {
+        self.run(move |db| {
+            db.execute(
+                "UPDATE downloads SET url = ?2 WHERE id = ?1",
+                params![id, url],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn set_speed_limit(&self, id: Id, limit: Option<u64>) -> Result<(), Error> {
+        self.run(move |db| {
+            db.execute(
+                "UPDATE downloads SET speed_limit = ?2 WHERE id = ?1",
+                params![id, limit.map(signed)],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Forgets all progress and everything the server said.
+    pub async fn reset(&self, id: Id) -> Result<(), Error> {
+        self.run(move |db| {
+            let change = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            change.execute("DELETE FROM segments WHERE download_id = ?1", [id])?;
+            change.execute(
+                "UPDATE downloads SET file_name = NULL, part_name = NULL, size = NULL,
+                 etag = NULL, last_modified = NULL, resumable = 0, state = 'queued',
+                 problem = NULL, message = NULL, warning = NULL WHERE id = ?1",
+                [id],
+            )?;
+            change.commit()
+        })
+        .await
+    }
+
+    pub async fn delete(&self, id: Id) -> Result<(), Error> {
+        self.run(move |db| {
+            db.execute("DELETE FROM downloads WHERE id = ?1", [id])?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Asks whichever process runs the download to pause it, or takes that back.
+    pub async fn request_pause(&self, id: Id, wanted: bool) -> Result<(), Error> {
+        self.run(move |db| {
+            db.execute(
+                "UPDATE downloads SET pause_requested = ?2 WHERE id = ?1",
+                params![id, wanted],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn pause_requested(&self, id: Id) -> Result<bool, Error> {
+        self.run(move |db| {
+            db.query_row(
+                "SELECT pause_requested FROM downloads WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()
+        })
+        .await
+        .map(Option::unwrap_or_default)
+    }
+
+    pub async fn site_connections(&self, site: String) -> Result<Option<u32>, Error> {
+        self.run(move |db| {
+            db.query_row(
+                "SELECT max_connections FROM site_rules WHERE site = ?1",
+                [site],
+                |row| row.get(0),
+            )
+            .optional()
+        })
+        .await
+        .map(Option::flatten)
+    }
+
+    pub async fn set_site_connections(&self, site: String, most: Option<u32>) -> Result<(), Error> {
+        self.run(move |db| {
+            db.execute(
+                "INSERT INTO site_rules (site, max_connections) VALUES (?1, ?2)
+                 ON CONFLICT (site) DO UPDATE SET max_connections = ?2",
+                params![site, most],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        // Closing the channel lets the thread finish what is waiting.
+        drop(self.jobs.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn prepare(db: &mut Connection) -> Result<(), Error> {
+    db.busy_timeout(Duration::from_secs(10))?;
+    db.pragma_update(None, "journal_mode", "WAL")?;
+    // Survive power cuts, not just crashes.
+    db.pragma_update(None, "synchronous", "FULL")?;
+    db.pragma_update(None, "foreign_keys", true)?;
+
+    let change = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i64 = change.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    match version {
+        0 => {
+            change.execute_batch(SCHEMA)?;
+            change.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
+        SCHEMA_VERSION => {}
+        _ => return Err(Error::NewerDatabase),
+    }
+    change.commit()?;
+    Ok(())
+}
+
+fn write_segments(db: &Connection, id: Id, segments: &[Saved]) -> rusqlite::Result<()> {
+    db.execute("DELETE FROM segments WHERE download_id = ?1", [id])?;
+    let mut insert = db.prepare_cached(
+        "INSERT INTO segments (download_id, start, end, written) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for part in segments {
+        insert.execute(params![
+            id,
+            signed(part.start),
+            part.end.map(signed),
+            signed(part.written)
+        ])?;
+    }
+    Ok(())
+}
+
+fn select(rest: &str) -> String {
+    format!(
+        "SELECT id, url, page_url, folder, wanted_name, file_name, part_name, size, etag,
+         last_modified, resumable, state, problem, message, warning, checksum, speed_limit,
+         connections, created_at, finished_at,
+         (SELECT COALESCE(SUM(written), 0) FROM segments WHERE download_id = downloads.id)
+         FROM downloads {rest}"
+    )
+}
+
+fn read(row: &Row) -> rusqlite::Result<Download> {
+    let state: String = row.get(11)?;
+    let problem: Option<String> = row.get(12)?;
+    let checksum: Option<String> = row.get(15)?;
+    Ok(Download {
+        id: row.get(0)?,
+        url: row.get(1)?,
+        page_url: row.get(2)?,
+        folder: PathBuf::from(row.get::<_, String>(3)?),
+        wanted_name: row.get(4)?,
+        file_name: row.get(5)?,
+        part_name: row.get(6)?,
+        size: row.get::<_, Option<i64>>(7)?.map(unsigned),
+        etag: row.get(8)?,
+        last_modified: row.get(9)?,
+        resumable: row.get(10)?,
+        state: State::parse(&state).unwrap_or(State::Failed),
+        problem: problem.as_deref().and_then(Problem::parse),
+        message: row.get(13)?,
+        warning: row.get(14)?,
+        checksum: checksum.and_then(|text| text.parse().ok()),
+        speed_limit: row.get::<_, Option<i64>>(16)?.map(unsigned),
+        connections: row.get(17)?,
+        created_at: row.get(18)?,
+        finished_at: row.get(19)?,
+        written: unsigned(row.get(20)?),
+    })
+}
+
+/// SQLite numbers are signed. No real file comes near the limit.
+fn signed(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+fn unsigned(value: i64) -> u64 {
+    u64::try_from(value).unwrap_or(0)
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| signed(time.as_secs()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta() -> Meta {
+        Meta {
+            size: Some(100),
+            etag: Some("\"a\"".into()),
+            last_modified: None,
+            resumable: true,
+        }
+    }
+
+    fn piece(start: u64, end: u64, written: u64) -> Saved {
+        Saved {
+            start,
+            end: Some(end),
+            written,
+        }
+    }
+
+    #[tokio::test]
+    async fn remembers_downloads_after_reopening() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let pieces = vec![piece(0, 50, 20), piece(50, 100, 5)];
+        let id = {
+            let store = Store::open(&path).unwrap();
+            let id = store
+                .add(NewDownload::new("http://a.test/b", dir.path()))
+                .await
+                .unwrap();
+            let folder = dir.path().to_path_buf();
+            let begun = store
+                .begin(id, folder, "b".into(), meta(), pieces.clone())
+                .await;
+            assert!(begun.unwrap());
+            id
+        };
+        let store = Store::open(&path).unwrap();
+        let download = store.get(id).await.unwrap();
+        assert_eq!(download.file_name.as_deref(), Some("b"));
+        assert_eq!(download.size, Some(100));
+        assert_eq!(download.written, 25);
+        assert_eq!(store.segments(id).await.unwrap(), pieces);
+
+        store.delete(id).await.unwrap();
+        assert!(store.segments(id).await.unwrap().is_empty());
+        assert!(matches!(store.get(id).await, Err(Error::NoSuchDownload(_))));
+    }
+
+    #[tokio::test]
+    async fn two_downloads_never_share_a_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("test.db")).unwrap();
+        let mut results = Vec::new();
+        for name in ["File.txt", "file.TXT"] {
+            let new = NewDownload::new("http://a.test/b", dir.path());
+            let id = store.add(new).await.unwrap();
+            let folder = dir.path().to_path_buf();
+            let begun = store
+                .begin(id, folder, name.into(), meta(), vec![piece(0, 100, 0)])
+                .await;
+            results.push(begun.unwrap());
+        }
+        assert_eq!(results, [true, false]);
+    }
+
+    #[test]
+    fn refuses_a_newer_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        drop(Store::open(&path).unwrap());
+        Connection::open(&path)
+            .unwrap()
+            .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+        assert!(matches!(Store::open(&path), Err(Error::NewerDatabase)));
+    }
+}
