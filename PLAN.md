@@ -5,7 +5,7 @@ A native download manager for Windows, macOS and Linux, written in Rust with a S
 - **Licence:** GPLv3 or later
 - **First release:** Windows 10 and 11, with Firefox
 - **Next release:** macOS and Linux, with Firefox
-- **Status:** stage 1 is finished on all three systems; stage 2 is next
+- **Status:** stage 1 is finished on all three systems; stage 2 works on Windows and Linux, and waits for the automatic build on macOS
 - **Last updated:** 29 December 2026
 
 ## 1. Goal
@@ -371,9 +371,9 @@ Stages 1 to 6 are finished and tested on Windows. macOS and Linux only need to b
 
 ### Stage 2: tray app
 
-- [ ] Tray icon and menu, single instance, start at login
-- [ ] Main window with a basic list
-- [ ] Notifications
+- [x] Tray icon and menu, single instance, start at login
+- [x] Main window with a basic list, its own title bar and a right-click menu
+- [x] Notifications
 
 **Done when:** opening and closing the window 20 times doesn't disturb a running download on Windows, and the app builds on all three systems.
 
@@ -455,7 +455,7 @@ Run these on every push, on Windows, macOS and Linux:
 | Memory in the tray with no window | Under 50 MB |
 | Processor use when idle | Close to 0% |
 
-The memory figure is a starting guess. Adjust it after measuring in stage 2.
+Measured in stage 2 on Windows 10: 19 MB with only the tray icon, 29 MB while downloading, and no processor use when idle.
 
 ## 11. Security and privacy
 
@@ -493,7 +493,7 @@ Users are responsible for having the right to download what they choose. Some si
 ## 14. Still to decide
 
 - [x] "GPLv3 only" or "GPLv3 or later" (match your other tool): **GPLv3 or later**
-- [ ] Reuse the theme or structure of your existing Slint tool?
+- [x] Reuse the theme or structure of your existing Slint tool? **Yes: Okhre Stack's colours and controls, in its default style only, with the window as small as possible**
 - [ ] Trademark and web domain check for the name before going public
 - [ ] Before stage 7: pay for an Apple developer account to sign the macOS app, or ship it unsigned?
 - [ ] Before stage 7: which Mac and Linux computers will you test on?
