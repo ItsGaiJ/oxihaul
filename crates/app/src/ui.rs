@@ -23,7 +23,7 @@ mod made {
     slint::include_modules!();
 }
 pub use made::{Action, Row, Tone};
-use made::{AddWindow, Bar, LimitChoice, MainWindow, SettingsWindow, Tray};
+use made::{AddWindow, Appearance, Bar, LimitChoice, MainWindow, SettingsWindow, Tray};
 
 /// Bytes per second, and how the menus show them.
 const LIMITS: [(&str, Option<u64>); 7] = [
@@ -183,6 +183,7 @@ impl Ui {
 
     fn create(self: &Rc<Self>) -> Result<Window, PlatformError> {
         let main = MainWindow::new()?;
+        main.set_appearance(self.appearance());
         let rows = Rc::new(VecModel::default());
         main.set_rows(ModelRc::from(rows.clone()));
         if let Some((position, size)) = self.place.get() {
@@ -345,6 +346,7 @@ impl Ui {
     fn open_adding(self: &Rc<Self>, link: &str) -> Result<(), PlatformError> {
         if self.adding.borrow().is_none() {
             let main = AddWindow::new()?;
+            main.set_appearance(self.appearance());
             main.window().on_close_requested(self.action(|ui| {
                 ui.close_adding();
                 CloseRequestResponse::HideWindow
@@ -489,6 +491,15 @@ impl Ui {
                 ui.change_settings(|settings| settings.start_without_asking = on);
             }));
             main.on_set_autostart(self.action_with(|ui, on| ui.set_autostart(on)));
+            main.on_set_appearance(self.action_with(|ui, chosen| {
+                ui.change_settings(|settings| {
+                    settings.appearance = match chosen {
+                        Appearance::System => oxihaul_engine::Appearance::System,
+                        Appearance::Light => oxihaul_engine::Appearance::Light,
+                        Appearance::Dark => oxihaul_engine::Appearance::Dark,
+                    };
+                });
+            }));
             self.settings_window.replace(Some(main));
             self.show_settings();
             self.show_autostart();
@@ -599,8 +610,24 @@ impl Ui {
         self.show_settings();
     }
 
+    fn appearance(&self) -> Appearance {
+        match self.settings.borrow().appearance {
+            oxihaul_engine::Appearance::System => Appearance::System,
+            oxihaul_engine::Appearance::Light => Appearance::Light,
+            oxihaul_engine::Appearance::Dark => Appearance::Dark,
+        }
+    }
+
     fn show_settings(&self) {
+        let appearance = self.appearance();
+        if let Some(window) = &*self.window.borrow() {
+            window.main.set_appearance(appearance);
+        }
+        if let Some(adding) = &*self.adding.borrow() {
+            adding.main.set_appearance(appearance);
+        }
         if let Some(main) = &*self.settings_window.borrow() {
+            main.set_appearance(appearance);
             main.set_folder(view::short_path(&self.folder(), PATH_LENGTH).into());
             main.set_start_without_asking(self.settings.borrow().start_without_asking);
         }

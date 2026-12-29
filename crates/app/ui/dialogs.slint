@@ -2,8 +2,8 @@
 
 // The small windows that open on top of the main one.
 
-import { Theme, Tone } from "theme.slint";
-import { Button, Check, Field, FolderBox, Icons, TitleButton } from "controls.slint";
+import { Appearance, Theme, Tone } from "theme.slint";
+import { Button, Check, Field, FolderBox, Icons, Segmented, TitleButton } from "controls.slint";
 
 // As large as its content, with a title line that moves it.
 component SmallWindow inherits Window {
@@ -92,6 +92,7 @@ component Line inherits HorizontalLayout {
 }
 
 export component AddWindow inherits SmallWindow {
+    in-out property <Appearance> appearance <=> Theme.appearance;
     in-out property <string> link;
     // What the server said about the link.
     in property <string> name;
@@ -219,6 +220,7 @@ export component AddWindow inherits SmallWindow {
 }
 
 export component SettingsWindow inherits SmallWindow {
+    in-out property <Appearance> appearance <=> Theme.appearance;
     in property <string> folder;
     in property <bool> start-without-asking;
     in property <bool> autostart-supported;
@@ -229,6 +231,7 @@ export component SettingsWindow inherits SmallWindow {
     callback pick-folder;
     callback set-start-without-asking(bool);
     callback set-autostart(bool);
+    callback set-appearance(Appearance);
 
     title: "Settings";
     accepted => {
@@ -246,6 +249,23 @@ export component SettingsWindow inherits SmallWindow {
             path: root.folder;
             clicked => {
                 root.pick-folder();
+            }
+        }
+    }
+
+    HorizontalLayout {
+        Text {
+            horizontal-stretch: 1;
+            text: "Theme";
+            color: Theme.muted;
+            vertical-alignment: center;
+        }
+
+        Segmented {
+            options: ["System", "Light", "Dark"];
+            current: root.appearance == Appearance.system ? 0 : root.appearance == Appearance.light ? 1 : 2;
+            selected(index) => {
+                root.set-appearance(index == 0 ? Appearance.system : index == 1 ? Appearance.light : Appearance.dark);
             }
         }
     }

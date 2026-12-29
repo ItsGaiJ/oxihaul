@@ -8,8 +8,12 @@ import { Palette } from "std-widgets.slint";
 // Waiting, downloading, finished, paused by the user, interrupted, failed.
 export enum Tone { off, busy, ok, paused, warn, bad }
 
+export enum Appearance { system, light, dark }
+
 export global Theme {
-    property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    // Each window has its own copy of this, so the choice is set in all of them.
+    in-out property <Appearance> appearance;
+    property <bool> dark: appearance == Appearance.system ? Palette.color-scheme == ColorScheme.dark : appearance == Appearance.dark;
 
     out property <color> window: dark ? #1d1713 : #f6f2ee;
     out property <color> card: dark ? #fff5eb0d : #ffffff;
@@ -19,6 +23,8 @@ export global Theme {
     out property <color> control-hover: dark ? #fff5eb1f : #f3eee9;
     out property <color> control-pressed: dark ? #fff5eb29 : #ebe4dd;
     out property <color> control-shadow: dark ? #00000040 : #3c230f1a;
+    // Behind a row of choices.
+    out property <color> track: dark ? #fff5eb0a : #3c230f0d;
     out property <color> hover: dark ? #fff5eb12 : #3c230f0d;
     out property <color> pressed: dark ? #fff5eb1f : #3c230f1a;
     // The close button under the pointer, as Windows draws it.

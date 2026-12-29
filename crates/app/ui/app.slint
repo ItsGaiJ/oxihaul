@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { Theme, Tone } from "theme.slint";
+import { Appearance, Theme, Tone } from "theme.slint";
 import { Action, LimitChoice, Row } from "types.slint";
 import { Button, FolderLine, Icon, IconButton, Icons, Scroller, WindowButtons } from "controls.slint";
 import { AddWindow, SettingsWindow } from "dialogs.slint";
@@ -9,7 +9,7 @@ import { Tray } from "tray.slint";
 import "../fonts/Inter-Medium.ttf";
 import "../fonts/Inter-SemiBold.ttf";
 
-export { AddWindow, SettingsWindow, Tray, Action, LimitChoice, Row, Tone }
+export { Appearance, AddWindow, SettingsWindow, Tray, Action, LimitChoice, Row, Tone }
 
 // The question under the buttons.
 export enum Bar { none, remove, restart, delete-file }
@@ -141,6 +141,7 @@ component DownloadRow inherits Rectangle {
 }
 
 export component MainWindow inherits Window {
+    in-out property <Appearance> appearance <=> Theme.appearance;
     in property <[Row]> rows;
     // The chosen download, kept up to date by the Rust side.
     in property <Row> current;
