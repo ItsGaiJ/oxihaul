@@ -1,0 +1,143 @@
+<h1>
+  <img src="crates/app/assets/icon.svg" alt="" width="36" height="36">
+  Oxihaul
+</h1>
+
+[![CI](https://github.com/ItsGaiJ/oxihaul/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ItsGaiJ/oxihaul/actions/workflows/ci.yml)
+[![Licence: GPL-3.0-or-later](https://img.shields.io/badge/licence-GPL--3.0--or--later-blue)](LICENSE)
+[![Windows 10 and 11](https://img.shields.io/badge/Windows-10%20%7C%2011-blue)](#requirements)
+
+A small, native download manager for Windows, written in Rust. Oxihaul downloads files
+over several connections, picks up where it stopped, and takes downloads over from
+Firefox.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/window-dark.png">
+  <img src="docs/window.png" alt="Oxihaul's window with a list of downloads, and its menu">
+</picture>
+
+## Features
+
+- **Several connections per file**, 8 by default. A connection that finishes early takes
+  over half of the largest piece that is left.
+- **Resumes after anything**: a lost connection, a crash or a restart. Oxihaul records
+  progress only once the data is safely on disk, and checks that the file on the server
+  is still the same.
+- **Expired links can be replaced.** Paste a new link and the download continues from
+  where it was.
+- **Works with Firefox.** Click a download as usual and Oxihaul takes it. If it can't,
+  Firefox downloads the file itself, so nothing gets lost.
+- **A queue**, with as many downloads at once as you like, and a speed limit for all of
+  them together.
+- **Categories** that sort files by type, each with its own folder.
+- **Site rules** for the number of connections, and for sites that Firefox should keep.
+- **Stays out of the way.** Closing the window doesn't stop downloads, and copying a link
+  never opens one. The window is small and has light and dark themes.
+- **No account, no activation, no ads, no tracking.** The interface is native: there is
+  no browser inside.
+- In English and French.
+
+## Requirements
+
+- Windows 10 or 11, 64-bit.
+- Firefox 140 or later, to catch downloads. Oxihaul also works without it.
+
+The code also builds for macOS and Linux and has automatic tests there, but there are no
+packages for them yet.
+
+## Installation
+
+Get the latest version from the
+[Releases page](https://github.com/ItsGaiJ/oxihaul/releases). If there is none yet, the
+first one is still being prepared: [build Oxihaul from source](#building-from-source)
+until then.
+
+- **`oxihaul-<version>-setup.exe`** installs Oxihaul for your account. It doesn't need
+  administrator rights.
+- **`oxihaul-<version>-portable.zip`** runs from any folder and keeps its settings and
+  its list of downloads there.
+
+`SHA256SUMS.txt` on the same page holds the checksums. The programs aren't signed, so
+Windows may show "Windows protected your PC". To go on, click **More info**, then
+**Run anyway**.
+
+To update, open **Settings**, then **About**, and choose **Check for updates**. Oxihaul
+never looks for updates by itself.
+
+### Firefox
+
+Start Oxihaul once, so that Firefox can find it, then add the extension. The
+[extension's page](extension/README.md) says how, and which downloads stay with Firefox.
+
+Hold **Alt** while clicking a link to leave that one download to Firefox.
+
+## Using it
+
+Oxihaul lives in the notification area. Click its icon to open the window, and right-click
+a download for everything you can do with it.
+
+| Key | What it does |
+| --- | --- |
+| <kbd>Ctrl</kbd>+<kbd>V</kbd> or <kbd>Ctrl</kbd>+<kbd>N</kbd> | Add the link you copied |
+| <kbd>Space</kbd> | Pause or resume the chosen download |
+| <kbd>Delete</kbd> | Remove it from the list |
+| <kbd>Esc</kbd> | Close a question or a message |
+
+**Quit** in the menu pauses all downloads and ends Oxihaul.
+
+## Privacy
+
+Oxihaul has no telemetry. It connects only to the servers of your downloads, and to GitHub
+when you check for updates.
+
+Firefox sends the cookies for a link along with it, because many sites need them. They are
+stored on your PC, sent only to that site, and deleted when the download finishes.
+
+## Building from source
+
+You need [Rust](https://rustup.rs) 1.95 or later. On Linux, you also need the development
+files of fontconfig (`libfontconfig-dev` on Debian and Ubuntu).
+
+```sh
+cargo build --workspace --release
+```
+
+The programs are then in `target/release`: start `oxihaul`. To build the installer, see
+[Windows packages](packaging/windows/README.md).
+
+| Folder | What it holds |
+| --- | --- |
+| `crates/engine` | Downloads, resuming, the queue and the database |
+| `crates/app` | The window and the tray icon, made with [Slint](https://slint.dev) |
+| `crates/bridge` | The small program that Firefox talks to |
+| `crates/protocol` | The messages between these programs |
+| `crates/platform` | Everything that differs between systems |
+| `crates/cli` | A command line for testing |
+| `extension` | The Firefox extension |
+| `tests/server` | A test server that misbehaves on purpose |
+
+## Contributing
+
+Bug reports, ideas, translations and code are welcome. For anything larger than a small
+fix, please open an [issue](https://github.com/ItsGaiJ/oxihaul/issues) first.
+
+Work happens on the `develop` branch, so open pull requests against it. `main` holds what
+has been released. Before you open one, run what the automatic checks run:
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked
+cargo test --workspace --locked
+cargo deny check
+```
+
+Code that differs between systems belongs in `crates/platform`; a test makes sure of it.
+Translations are `.po` files in `crates/app/lang`.
+
+## Licence
+
+Copyright © 2026 ItsGaiJ. Oxihaul is free software under the
+[GNU General Public License, version 3 or later](LICENSE).
+
+The window uses the [Inter](https://github.com/rsms/inter) font, under the
+[SIL Open Font License 1.1](crates/app/fonts/OFL.txt).
