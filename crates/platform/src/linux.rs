@@ -5,13 +5,17 @@ use std::path::Path;
 
 use crate::unix;
 pub use crate::unix::{
-    Job, autostart, channel_path, check_owner, disk_id, notify, private, register_bridge,
-    set_autostart, set_up_notifications, start_detached, stay_above, unregister_bridge,
-    write_all_at,
+    Job, autostart, channel_path, check_owner, disk_id, language, notify, private, register_bridge,
+    remove_notifications, repair_autostart, set_autostart, set_up_notifications, start_detached,
+    start_installer, stay_above, unregister_bridge, updater, write_all_at,
 };
 
 pub fn open_file(path: &Path) -> io::Result<()> {
     unix::launch("xdg-open", &[], path)
+}
+
+pub fn open_page(link: &str) -> io::Result<()> {
+    unix::launch("xdg-open", &[], Path::new(link))
 }
 
 /// Not every file manager can select a file, so this only opens the folder.

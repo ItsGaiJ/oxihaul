@@ -14,11 +14,15 @@ use std::thread;
 use interprocess::local_socket::{ListenerOptions, Stream};
 use raw_window_handle::RawWindowHandle;
 
-use crate::Error;
+use crate::{Error, Updater};
 
 // Starting at login, notifications and Firefox arrive in stage 7.
 
 pub fn autostart() -> Result<bool, Error> {
+    Err(Error::Unsupported("starting at login"))
+}
+
+pub fn repair_autostart() -> Result<(), Error> {
     Err(Error::Unsupported("starting at login"))
 }
 
@@ -32,6 +36,29 @@ pub fn set_autostart(_on: bool) -> Result<(), Error> {
 
 pub fn set_up_notifications(_icon: &Path) -> Result<(), Error> {
     Err(Error::Unsupported("showing notifications"))
+}
+
+pub fn remove_notifications() -> Result<(), Error> {
+    Err(Error::Unsupported("showing notifications"))
+}
+
+/// Packages bring their own updates.
+pub fn updater(_program: &Path) -> Option<Updater> {
+    None
+}
+
+pub fn language() -> Option<String> {
+    ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .filter_map(|name| env::var(name).ok())
+        .find(|value| !value.is_empty())
+        .and_then(|value| language_code(&value))
+}
+
+/// Reads the language in `fr_FR.UTF-8`.
+fn language_code(locale: &str) -> Option<String> {
+    let code = locale.split(['_', '.', '@', '-']).next()?;
+    (code.len() >= 2 && code.bytes().all(|byte| byte.is_ascii_lowercase())).then(|| code.to_owned())
 }
 
 pub fn notify(_title: &str, _text: &str) -> Result<(), Error> {
@@ -92,6 +119,11 @@ pub fn start_detached(program: &Path, options: &[&str]) -> io::Result<()> {
     let mut child = command.spawn()?;
     thread::spawn(move || child.wait());
     Ok(())
+}
+
+/// Never happens, because there is no [`updater`].
+pub fn start_installer(program: &Path, options: &[&str]) -> io::Result<()> {
+    start_detached(program, options)
 }
 
 /// Runs a small system program, and collects it when it ends.
@@ -175,6 +207,15 @@ pub fn sync_parent(path: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn reads_the_language_of_a_locale() {
+        assert_eq!(language_code("fr_FR.UTF-8").as_deref(), Some("fr"));
+        assert_eq!(language_code("en").as_deref(), Some("en"));
+        for none in ["C", "C.UTF-8", "POSIX", ""] {
+            assert_eq!(language_code(none), None, "{none}");
+        }
+    }
 
     #[test]
     fn refuses_a_folder_others_can_open() {

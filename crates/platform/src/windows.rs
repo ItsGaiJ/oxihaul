@@ -24,6 +24,7 @@ use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION, HANDLE_FLAG_INHERIT,
     LocalFree, SetHandleInformation,
 };
+use windows_sys::Win32::Globalization::{GetUserDefaultUILanguage, LCIDToLocaleName};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
 };
@@ -39,9 +40,11 @@ use windows_sys::Win32::System::Ioctl::{FILE_SET_SPARSE_BUFFER, FSCTL_SET_SPARSE
 use windows_sys::Win32::System::Threading::{
     CREATE_BREAKAWAY_FROM_JOB, DETACHED_PROCESS, GetCurrentProcess, OpenProcessToken,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{GWLP_HWNDPARENT, SetWindowLongPtrW};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GWL_EXSTYLE, GWLP_HWNDPARENT, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_APPWINDOW,
+};
 
-use crate::Error;
+use crate::{Error, PORTABLE, Updater};
 
 const NAME: &str = "Oxihaul";
 /// Windows shows this app's notifications under the name registered for it.
@@ -49,6 +52,10 @@ const APP_ID: &str = "ItsGaiJ.Oxihaul";
 const APP_IDS: &str = r"Software\Classes\AppUserModelId";
 /// Where Firefox looks for programs it can talk to.
 const FIREFOX_HOSTS: &str = r"Software\Mozilla\NativeMessagingHosts";
+/// What Windows starts when the user logs in.
+const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+/// The installer leaves this next to the programs.
+const UNINSTALLER: &str = "unins000.exe";
 
 pub fn autostart() -> Result<bool, Error> {
     launcher(NAME)?.is_enabled().map_err(launch_error)
@@ -64,15 +71,78 @@ pub fn set_autostart(on: bool) -> Result<(), Error> {
     .map_err(launch_error)
 }
 
+pub fn repair_autostart() -> Result<(), Error> {
+    repair(&launcher(NAME)?, NAME)
+}
+
+fn repair(launcher: &AutoLaunch, name: &str) -> Result<(), Error> {
+    // Not if the user turned it off, here or in the Task Manager.
+    if !launcher.is_enabled().map_err(launch_error)? {
+        return Ok(());
+    }
+    let command = CURRENT_USER
+        .open(RUN)
+        .and_then(|key| key.get_string(name))
+        .map_err(io::Error::from)?;
+    // Another copy that still works stays the one that starts.
+    let program = command.strip_suffix(" --tray").unwrap_or(&command);
+    if Path::new(program.trim_matches('"')).is_file() {
+        return Ok(());
+    }
+    launcher.enable().map_err(launch_error)
+}
+
+pub fn language() -> Option<String> {
+    // SAFETY: this only reads a setting of the user.
+    let language = unsafe { GetUserDefaultUILanguage() };
+    // The longest name Windows has, with its zero.
+    let mut name = [0; 85];
+    // SAFETY: `name` has the given length.
+    let written =
+        unsafe { LCIDToLocaleName(u32::from(language), name.as_mut_ptr(), name.len() as i32, 0) };
+    let length = usize::try_from(written).ok()?.checked_sub(1)?;
+    let name = String::from_utf16(name.get(..length)?).ok()?;
+    let code = name.split('-').next()?.to_ascii_lowercase();
+    (!code.is_empty()).then_some(code)
+}
+
+/// The installer replaces an installed copy as well as a portable one.
+pub fn updater(program: &Path) -> Option<Updater> {
+    let folder = program.parent()?;
+    let mut options: Vec<String> = [
+        "/VERYSILENT",
+        "/SUPPRESSMSGBOXES",
+        "/NORESTART",
+        "/CURRENTUSER",
+        "/UPDATE",
+    ]
+    .map(String::from)
+    .into();
+    if folder.join(PORTABLE).is_file() {
+        options.push("/PORTABLE".into());
+    } else if !folder.join(UNINSTALLER).is_file() {
+        return None;
+    }
+    options.push(format!("/DIR={}", folder.to_str()?));
+    Some(Updater {
+        file: "setup.exe",
+        options,
+    })
+}
+
 pub fn stay_above(window: RawWindowHandle, owner: RawWindowHandle) -> Result<(), Error> {
     let (RawWindowHandle::Win32(window), RawWindowHandle::Win32(owner)) = (window, owner) else {
         return Err(Error::Unsupported("this kind of window"));
     };
-    // For a window that isn't inside another one, this sets its owner.
+    let window = window.hwnd.get() as _;
+    // For a window that isn't inside another one, the first call sets its owner.
+    // The others remove a mark that would give it a taskbar button anyway.
     // SAFETY: both windows exist, because their handles are borrowed from them.
     // Windows checks the handles itself.
     unsafe {
-        SetWindowLongPtrW(window.hwnd.get() as _, GWLP_HWNDPARENT, owner.hwnd.get());
+        SetWindowLongPtrW(window, GWLP_HWNDPARENT, owner.hwnd.get());
+        let style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+        SetWindowLongPtrW(window, GWL_EXSTYLE, style & !(WS_EX_APPWINDOW as isize));
     }
     Ok(())
 }
@@ -105,6 +175,21 @@ pub fn set_up_notifications(icon: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+pub fn remove_notifications() -> Result<(), Error> {
+    remove_key(&format!(r"{APP_IDS}\{APP_ID}"))
+}
+
+/// Removes a key and everything in it, if it's there.
+fn remove_key(path: &str) -> Result<(), Error> {
+    match CURRENT_USER.remove_tree(path) {
+        // The lower half is the usual error number.
+        Err(error) if error.code().0 & 0xFFFF != ERROR_FILE_NOT_FOUND.cast_signed() => {
+            Err(io::Error::from(error).into())
+        }
+        _ => Ok(()),
+    }
+}
+
 pub fn notify(title: &str, text: &str) -> Result<(), Error> {
     Notification::new()
         .app_id(APP_ID)
@@ -134,18 +219,22 @@ pub fn register_bridge(name: &str, manifest: &str, data_dir: &Path) -> Result<()
 }
 
 pub fn unregister_bridge(name: &str) -> Result<(), Error> {
-    match CURRENT_USER.remove_tree(format!(r"{FIREFOX_HOSTS}\{name}")) {
-        // The lower half is the usual error number.
-        Err(error) if error.code().0 & 0xFFFF != ERROR_FILE_NOT_FOUND.cast_signed() => {
-            Err(io::Error::from(error).into())
-        }
-        _ => Ok(()),
-    }
+    remove_key(&format!(r"{FIREFOX_HOSTS}\{name}"))
 }
 
 /// Firefox puts the programs it starts in a job, and ends the whole job when it
 /// closes. The started program leaves that job, or doesn't start at all.
 pub fn start_detached(program: &Path, options: &[&str]) -> io::Result<()> {
+    start(program, options, CREATE_BREAKAWAY_FROM_JOB)
+}
+
+/// The app itself isn't in Firefox's job. Another one, such as that of a
+/// launcher, may forbid leaving it, and that's no reason not to start.
+pub fn start_installer(program: &Path, options: &[&str]) -> io::Result<()> {
+    start(program, options, 0)
+}
+
+fn start(program: &Path, options: &[&str], flags: u32) -> io::Result<()> {
     // Otherwise the new program would hold Firefox's side of our pipes open.
     let (input, output, errors) = (io::stdin(), io::stdout(), io::stderr());
     for handle in [
@@ -164,7 +253,7 @@ pub fn start_detached(program: &Path, options: &[&str]) -> io::Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS)
+        .creation_flags(flags | DETACHED_PROCESS)
         .spawn()
         .map(drop)
 }
@@ -219,6 +308,10 @@ impl Job {
 
 pub fn open_file(path: &Path) -> io::Result<()> {
     explorer(&format!("\"{}\"", path.display()))
+}
+
+pub fn open_page(link: &str) -> io::Result<()> {
+    explorer(&format!("\"{link}\""))
 }
 
 pub fn show_in_folder(path: &Path) -> io::Result<()> {
@@ -473,15 +566,43 @@ mod tests {
         launcher.disable().unwrap();
         assert!(!launcher.is_enabled().unwrap());
         launcher.enable().unwrap();
-        let command = CURRENT_USER
-            .open(r"Software\Microsoft\Windows\CurrentVersion\Run")
-            .and_then(|key| key.get_string("Oxihaul test"));
+        let command = || {
+            let key = CURRENT_USER.create(RUN).unwrap();
+            key.get_string("Oxihaul test")
+        };
+        let first = command();
+        // As if the app had been in another folder.
+        let key = CURRENT_USER.create(RUN).unwrap();
+        key.set_string("Oxihaul test", r"C:\old\oxihaul.exe --tray")
+            .unwrap();
+        let repaired = repair(&launcher, "Oxihaul test");
+        let second = command();
         let enabled = launcher.is_enabled();
         launcher.disable().unwrap();
         assert!(enabled.unwrap());
         assert!(!launcher.is_enabled().unwrap());
-        let command = command.unwrap();
-        assert!(command.ends_with(" --tray"), "{command}");
+        let first = first.unwrap();
+        assert!(first.ends_with(" --tray"), "{first}");
+        repaired.unwrap();
+        assert_eq!(second.unwrap(), first);
+        // What is off stays off.
+        repair(&launcher, "Oxihaul test").unwrap();
+        assert!(!launcher.is_enabled().unwrap());
+    }
+
+    #[test]
+    fn installed_and_portable_copies_can_be_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("oxihaul.exe");
+        assert_eq!(updater(&program), None);
+        fs::write(dir.path().join(UNINSTALLER), "").unwrap();
+        let installed = updater(&program).unwrap().options;
+        let folder = format!("/DIR={}", dir.path().display());
+        assert!(installed.contains(&folder), "{installed:?}");
+        assert!(!installed.contains(&"/PORTABLE".into()));
+        fs::write(dir.path().join(PORTABLE), "").unwrap();
+        let portable = updater(&program).unwrap().options;
+        assert!(portable.contains(&"/PORTABLE".into()));
     }
 
     #[test]

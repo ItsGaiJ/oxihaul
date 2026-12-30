@@ -40,11 +40,28 @@ pub enum Error {
     Io(#[from] io::Error),
 }
 
+/// A file with this name next to the programs makes them a portable copy, which
+/// keeps its data in its own folder.
+pub const PORTABLE: &str = "portable.txt";
+
 /// Folder for the database and other app data. It may not exist yet.
 pub fn data_dir() -> Result<PathBuf, Error> {
+    if let Some(folder) = env::current_exe().ok().as_deref().and_then(portable_data) {
+        return Ok(folder);
+    }
     ProjectDirs::from("", "", "Oxihaul")
         .map(|dirs| dirs.data_dir().to_path_buf())
         .ok_or(Error::NoHomeFolder)
+}
+
+fn portable_data(program: &Path) -> Option<PathBuf> {
+    let folder = program.parent()?;
+    folder.join(PORTABLE).is_file().then(|| folder.join("data"))
+}
+
+/// The language of the system's own menus, as a code such as `fr`.
+pub fn language() -> Option<String> {
+    system::language()
 }
 
 /// The user's normal download folder.
@@ -66,9 +83,43 @@ pub fn set_autostart(on: bool) -> Result<(), Error> {
     system::set_autostart(on)
 }
 
+/// If Oxihaul starts at login but isn't at that place any more, puts this copy
+/// there instead.
+pub fn repair_autostart() -> Result<(), Error> {
+    system::repair_autostart()
+}
+
 /// Gives notifications Oxihaul's name and icon. Call it once, before [`notify`].
 pub fn set_up_notifications(icon: &Path) -> Result<(), Error> {
     system::set_up_notifications(icon)
+}
+
+/// Takes back [`set_up_notifications`].
+pub fn remove_notifications() -> Result<(), Error> {
+    system::remove_notifications()
+}
+
+/// How this copy of Oxihaul can be replaced by a newer one. `None` if it can't
+/// replace itself: on this system, or because it was never installed.
+pub fn updater() -> Option<Updater> {
+    system::updater(&env::current_exe().ok()?)
+}
+
+/// Replaces this copy of Oxihaul.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Updater {
+    /// How the name of the file for this system ends, after the version.
+    pub file: &'static str,
+    options: Vec<String>,
+}
+
+impl Updater {
+    /// Starts a downloaded installer, which ends this app, replaces it and starts
+    /// it again. Check the file first.
+    pub fn run(&self, installer: &Path) -> io::Result<()> {
+        let options: Vec<&str> = self.options.iter().map(String::as_str).collect();
+        system::start_installer(installer, &options)
+    }
 }
 
 /// Tells Firefox about the program that passes its messages to Oxihaul, or
@@ -118,7 +169,8 @@ pub fn notify(title: &str, text: &str) -> Result<(), Error> {
 }
 
 /// Keeps a window on top of another one of this app, without a taskbar button of
-/// its own. Call it on the main thread, before `owner` closes.
+/// its own. Call it on the main thread, while `window` is still hidden and
+/// before `owner` closes.
 pub fn stay_above(
     window: &impl HasWindowHandle,
     owner: &impl HasWindowHandle,
@@ -151,6 +203,11 @@ pub fn pick_folder<W: HasWindowHandle + HasDisplayHandle>(
 pub fn open_file(path: &Path) -> io::Result<()> {
     path.metadata()?;
     system::open_file(path)
+}
+
+/// Opens a page in the user's browser. Never pass a link from outside.
+pub fn open_page(link: &'static str) -> io::Result<()> {
+    system::open_page(link)
 }
 
 /// Opens the folder of a file, and selects the file where that's possible.
@@ -214,6 +271,28 @@ mod tests {
     fn standard_folders_are_absolute() {
         assert!(data_dir().unwrap().is_absolute());
         assert!(downloads_dir().unwrap().is_absolute());
+    }
+
+    #[test]
+    fn a_portable_copy_keeps_its_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("oxihaul");
+        assert_eq!(portable_data(&program), None);
+        fs::write(dir.path().join(PORTABLE), "").unwrap();
+        assert_eq!(portable_data(&program), Some(dir.path().join("data")));
+    }
+
+    #[test]
+    fn languages_are_short_codes() {
+        if let Some(code) = language() {
+            assert!(code.len() >= 2, "{code}");
+            assert!(code.chars().all(|c| c.is_ascii_lowercase()), "{code}");
+        }
+    }
+
+    #[test]
+    fn a_copy_that_was_never_installed_is_left_alone() {
+        assert_eq!(updater(), None);
     }
 
     #[test]
