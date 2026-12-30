@@ -1,0 +1,101 @@
+name: Release
+
+# A tag that is exactly the version, such as 0.2.0, builds the Windows files and
+# drafts a release, which someone reads and publishes by hand. Started by hand,
+# it only builds: the files stay with the run.
+on:
+  push:
+    tags: ['[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    name: Installer and portable version
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # All of it, to see what main holds.
+          fetch-depth: 0
+
+      # Work happens on develop. Only what reached main is released.
+      - name: Check that main has this commit
+        if: github.ref_type == 'tag'
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          if ($LASTEXITCODE) { Write-Host "::error::this commit isn't on main"; exit 1 }
+
+      - run: rustup toolchain install stable --profile minimal
+      - run: rustup default stable
+
+      - name: Version
+        id: version
+        run: |
+          $meta = cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json
+          $version = ($meta.packages | Where-Object name -eq 'oxihaul-app').version
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne $version) {
+            Write-Host "::error::the tag $env:GITHUB_REF_NAME isn't the version, $version"
+            exit 1
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      # No cache: a release comes from its commit alone.
+      - run: cargo test --workspace --locked
+
+      - name: Install Inno Setup 7.1.1
+        id: inno
+        run: |
+          $url = 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe'
+          $sha256 = '8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0'
+          $setup = Join-Path $env:RUNNER_TEMP 'innosetup-7.1.1-x64.exe'
+          Invoke-WebRequest $url -OutFile $setup
+          $hash = (Get-FileHash $setup -Algorithm SHA256).Hash
+          if ($hash -ne $sha256) { Write-Host "::error::Inno Setup's SHA-256 is $hash"; exit 1 }
+          $dir = Join-Path $env:RUNNER_TEMP 'InnoSetup7'
+          $switches = '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/NOICONS', '/CURRENTUSER', "/DIR=`"$dir`""
+          $process = Start-Process $setup -ArgumentList $switches -Wait -PassThru
+          $iscc = Join-Path $dir 'ISCC.exe'
+          if ($process.ExitCode -or -not (Test-Path $iscc)) { Write-Host "::error::Inno Setup did not install ($($process.ExitCode))"; exit 1 }
+          "iscc=$iscc" >> $env:GITHUB_OUTPUT
+
+      - name: Build the packages
+        run: packaging/windows/build.ps1 -Iscc '${{ steps.inno.outputs.iscc }}'
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oxihaul-${{ steps.version.outputs.version }}
+          path: target/package/out/
+          if-no-files-found: error
+
+  release:
+    name: Draft release
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: oxihaul-${{ needs.build.outputs.version }}
+          path: out
+      - name: Draft the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: >
+          gh release create "$GITHUB_REF_NAME" out/*
+          --repo "$GITHUB_REPOSITORY" --draft --verify-tag
+          --title "Oxihaul $VERSION" --generate-notes
