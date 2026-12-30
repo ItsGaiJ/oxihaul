@@ -26,7 +26,7 @@ use crate::model::ChecksumKind;
 use crate::segments::{Saved, Segments};
 use crate::store::Meta;
 use crate::{
-    Checksum, Download, Error, Id, Inner, MAX_CONNECTIONS, Problem, Progress, State, names,
+    Checksum, Download, Error, Id, Inner, MAX_CONNECTIONS, Problem, Progress, Sort, State, names,
 };
 
 /// Collect this much before writing, so the disk isn't asked too often.
@@ -379,9 +379,35 @@ impl Job {
             Some(name) => name.clone(),
             None => http::file_name(response.as_ref(), &url),
         };
+        self.sort(&name).await?;
         let segments = Segments::new(size);
         let file = self.create(name, meta, &segments).await?;
         Ok((response.map(|response| (response, reach)), file, segments))
+    }
+
+    /// Chooses the category of a new file, and its folder, if nobody did.
+    async fn sort(&mut self, name: &str) -> Result<(), Ended> {
+        let sort = self.download.sort;
+        if sort == Sort::Off {
+            return Ok(());
+        }
+        let store = &self.inner.store;
+        let categories = store.categories().await?;
+        let found = match self.download.category {
+            Some(id) => categories.into_iter().find(|category| category.id == id),
+            None => categories.into_iter().find(|category| category.fits(name)),
+        };
+        let (category, folder) = found.map_or((None, None), |found| (Some(found.id), found.folder));
+        let folder = folder
+            .filter(|_| sort == Sort::Folder)
+            .unwrap_or_else(|| self.download.folder.clone());
+        store
+            .sorted(self.download.id, category, folder.clone())
+            .await?;
+        self.download.category = category;
+        self.download.folder = folder;
+        self.download.sort = Sort::Off;
+        Ok(())
     }
 
     /// Picks a free name, records it and only then creates the file. A crash in
@@ -460,12 +486,17 @@ impl Job {
         if !self.download.resumable {
             return Ok(1);
         }
-        let site = url.host_str().unwrap_or_default().to_owned();
-        let for_site = self.inner.store.site_connections(site).await?;
-        let wanted = self
-            .download
-            .connections
-            .unwrap_or(self.inner.config.connections);
+        let rule = self.inner.rule_for(url).await?;
+        let for_site = rule.and_then(|rule| rule.connections);
+        let wanted = match self.download.connections {
+            Some(wanted) => wanted,
+            None => {
+                let settings = self.inner.store.settings().await?;
+                settings
+                    .connections
+                    .unwrap_or(self.inner.config.connections)
+            }
+        };
         let most = wanted.min(for_site.unwrap_or(MAX_CONNECTIONS));
         Ok(most.clamp(1, MAX_CONNECTIONS) as usize)
     }

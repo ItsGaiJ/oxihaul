@@ -10,7 +10,7 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand};
 use oxihaul_engine::{
     Checksum, Config, Download, Engine, Id, MAX_CONNECTIONS, NewDownload, Problem, Progress,
-    Running, State,
+    Running, Sort, State,
 };
 use tokio::time::{Instant, sleep};
 use units::{bytes, parse_speed};
@@ -165,6 +165,11 @@ async fn add(engine: &Engine, options: Add) -> Result<bool> {
     if options.links.len() > 1 && (options.name.is_some() || options.checksum.is_some()) {
         return Err("--name and --checksum work with a single link".into());
     }
+    // A chosen folder counts more than that of a category.
+    let sort = match options.dir {
+        Some(_) => Sort::Category,
+        None => Sort::Folder,
+    };
     let folder = match options.dir {
         Some(folder) => folder,
         None => match engine.settings().await?.folder {
@@ -180,6 +185,7 @@ async fn add(engine: &Engine, options: Add) -> Result<bool> {
             checksum: options.checksum.clone(),
             speed_limit: options.limits.limit.filter(|&limit| limit > 0),
             connections: options.connections,
+            sort,
             ..NewDownload::new(link, &folder)
         };
         let id = engine.add(new).await?;

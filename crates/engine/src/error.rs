@@ -23,6 +23,12 @@ pub enum Error {
     BadChecksum,
     #[error("the folder name can't be stored as text")]
     BadFolder,
+    #[error("another category already has this name")]
+    NameTaken,
+    #[error("a category needs a name")]
+    NoName,
+    #[error("this isn't the name of a site")]
+    BadSite,
     #[error("there's no download {0}")]
     NoSuchDownload(Id),
     #[error("download {0} is already running")]

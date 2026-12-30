@@ -14,15 +14,31 @@ use tokio::sync::oneshot;
 use crate::http::{Visitor, parse_link};
 use crate::names::fold;
 use crate::segments::Saved;
-use crate::{Appearance, Download, Error, Id, NewDownload, Problem, Settings, State};
+use crate::{
+    Appearance, Category, Download, Error, Id, NewDownload, Place, Problem, Settings, SiteRule,
+    Sort, State,
+};
 
 /// How long to wait for other processes that use the database.
 const LONGEST_WAIT: Duration = Duration::from_secs(10);
 
 /// Each one brings the database to the next version, starting from an empty one.
 /// Add another when a table changes, and never edit those that were released.
-const MIGRATIONS: [&str; 3] = [VERSION_1, VERSION_2, VERSION_3];
+const MIGRATIONS: [&str; 4] = [VERSION_1, VERSION_2, VERSION_3, VERSION_4];
 const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
+
+/// The queue, where lower turns come first, and the first categories.
+const VERSION_4: &str = "
+ALTER TABLE downloads ADD COLUMN turn INTEGER;
+ALTER TABLE downloads ADD COLUMN sort INTEGER NOT NULL DEFAULT 0;
+INSERT OR IGNORE INTO categories (name, extensions) VALUES
+    ('Video', 'mp4 mkv webm avi mov wmv flv m4v mpg mpeg ts m2ts 3gp ogv'),
+    ('Audio', 'mp3 m4a flac wav ogg opus aac wma aiff mid'),
+    ('Images', 'jpg jpeg png gif webp bmp svg tif tiff heic avif psd ico'),
+    ('Documents', 'pdf doc docx xls xlsx ppt pptx odt ods odp rtf txt md csv epub mobi'),
+    ('Archives', 'zip rar 7z tar gz tgz bz2 xz zst cab lz iso img'),
+    ('Programs', 'exe msi msix appx apk dmg pkg deb rpm appimage jar');
+";
 
 /// Where a file goes once it is finished, if that was chosen after it began.
 const VERSION_3: &str = "ALTER TABLE downloads ADD COLUMN move_to TEXT;";
@@ -90,6 +106,12 @@ CREATE TABLE settings (
 const FOLDER: &str = "folder";
 const START_WITHOUT_ASKING: &str = "start_without_asking";
 const APPEARANCE: &str = "appearance";
+const LANGUAGE: &str = "language";
+const AT_ONCE: &str = "at_once";
+const CONNECTIONS: &str = "connections";
+const SPEED_LIMIT: &str = "speed_limit";
+const LEFT_TYPES: &str = "left_types";
+const WINDOW: &str = "window";
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 
@@ -146,8 +168,8 @@ impl Store {
             db.execute(
                 "INSERT INTO downloads
                  (url, page_url, folder, wanted_name, checksum, speed_limit, connections, created_at,
-                  user_agent, cookies)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                  user_agent, cookies, category_id, sort)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     new.url,
                     new.page_url,
@@ -159,6 +181,12 @@ impl Store {
                     now(),
                     new.user_agent,
                     new.cookies.map(|cookies| cookies.0),
+                    new.category,
+                    match new.sort {
+                        Sort::Off => 0,
+                        Sort::Category => 1,
+                        Sort::Folder => 2,
+                    },
                 ],
             )?;
             Ok(db.last_insert_rowid())
@@ -252,6 +280,163 @@ impl Store {
             if state == State::Done {
                 forget_cookies(db, id)?;
             }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Puts downloads at the end of the queue, or before all others. Leaves out
+    /// those that are finished. One that a crash stopped in its last step keeps
+    /// that state, because its file may already have its final name.
+    pub async fn queue(&self, ids: Vec<Id>, first: bool) -> Result<(), Error> {
+        self.run(move |db| {
+            let change = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let ends = "SELECT COALESCE(MIN(turn), 0), COALESCE(MAX(turn), 0) FROM downloads";
+            let (lowest, highest): (i64, i64) =
+                change.query_row(ends, [], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            let count = i64::try_from(ids.len()).unwrap_or(0);
+            let start = if first { lowest - count } else { highest + 1 };
+            for (id, turn) in ids.into_iter().zip(start..) {
+                change.execute(
+                    "UPDATE downloads SET problem = NULL, message = NULL, turn = ?2,
+                     state = CASE state WHEN 'finishing' THEN state ELSE 'queued' END
+                     WHERE id = ?1 AND state <> 'done'",
+                    [id, turn],
+                )?;
+            }
+            change.commit()
+        })
+        .await
+    }
+
+    /// The download whose turn it is.
+    pub async fn next_in_queue(&self) -> Result<Option<Id>, Error> {
+        self.run(|db| {
+            db.query_row(
+                "SELECT id FROM downloads WHERE turn IS NOT NULL ORDER BY turn, id LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+        })
+        .await
+    }
+
+    /// Takes a download out of the queue because it starts now. After a crash,
+    /// it counts as interrupted instead of being forgotten.
+    pub async fn take_turn(&self, id: Id) -> Result<(), Error> {
+        self.run(move |db| {
+            db.execute(
+                "UPDATE downloads SET turn = NULL,
+                 state = CASE state WHEN 'finishing' THEN state ELSE 'connecting' END
+                 WHERE id = ?1 AND turn IS NOT NULL",
+                [id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn leave_queue(&self, id: Id) -> Result<(), Error> {
+        self.run(move |db| {
+            db.execute(
+                "UPDATE downloads SET turn = NULL WHERE id = ?1 AND turn IS NOT NULL",
+                [id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn pause_queue(&self) -> Result<(), Error> {
+        self.run(|db| {
+            db.execute(
+                "UPDATE downloads SET turn = NULL,
+                 state = CASE state WHEN 'finishing' THEN state ELSE 'paused' END
+                 WHERE turn IS NOT NULL",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Records the category and the folder that were found for a new download.
+    pub async fn sorted(&self, id: Id, category: Option<Id>, folder: PathBuf) -> Result<(), Error> {
+        let folder = folder.to_str().ok_or(Error::BadFolder)?.to_owned();
+        self.run(move |db| {
+            // The category may have been removed just now.
+            db.execute(
+                "UPDATE downloads SET folder = ?3, sort = 0,
+                 category_id = (SELECT id FROM categories WHERE id = ?2) WHERE id = ?1",
+                params![id, category, folder],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn set_category(&self, id: Id, category: Option<Id>) -> Result<(), Error> {
+        self.run(move |db| {
+            db.execute(
+                "UPDATE downloads SET
+                 category_id = (SELECT id FROM categories WHERE id = ?2) WHERE id = ?1",
+                params![id, category],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn categories(&self) -> Result<Vec<Category>, Error> {
+        self.run(|db| {
+            db.prepare("SELECT id, name, folder, extensions FROM categories ORDER BY id")?
+                .query_map([], |row| {
+                    Ok(Category {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        folder: row.get::<_, Option<String>>(2)?.map(PathBuf::from),
+                        extensions: row.get(3)?,
+                    })
+                })?
+                .collect()
+        })
+        .await
+    }
+
+    /// Adds a category, or changes the one with the same number. Fails if
+    /// another one has the name.
+    pub async fn save_category(&self, category: Category) -> Result<Id, Error> {
+        let folder = match category.folder {
+            Some(folder) => Some(folder.to_str().ok_or(Error::BadFolder)?.to_owned()),
+            None => None,
+        };
+        let id = Some(category.id).filter(|id| *id != 0);
+        self.run(move |db| {
+            let change = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let others: Vec<String> = change
+                .prepare("SELECT name FROM categories WHERE id IS NOT ?1")?
+                .query_map([id], |row| row.get(0))?
+                .collect::<Result<_, _>>()?;
+            if others.iter().any(|name| fold(name) == fold(&category.name)) {
+                return Ok(None);
+            }
+            change.execute(
+                "INSERT INTO categories (id, name, folder, extensions) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (id) DO UPDATE SET name = ?2, folder = ?3, extensions = ?4",
+                params![id, category.name, folder, category.extensions],
+            )?;
+            let id = id.unwrap_or_else(|| change.last_insert_rowid());
+            change.commit()?;
+            Ok(Some(id))
+        })
+        .await?
+        .ok_or(Error::NameTaken)
+    }
+
+    pub async fn remove_category(&self, id: Id) -> Result<(), Error> {
+        self.run(move |db| {
+            db.execute("DELETE FROM categories WHERE id = ?1", [id])?;
             Ok(())
         })
         .await
@@ -464,17 +649,40 @@ impl Store {
         .map(Option::unwrap_or_default)
     }
 
-    pub async fn site_connections(&self, site: String) -> Result<Option<u32>, Error> {
-        self.run(move |db| {
-            db.query_row(
-                "SELECT max_connections FROM site_rules WHERE site = ?1",
-                [site],
-                |row| row.get(0),
-            )
-            .optional()
+    pub async fn site_rules(&self) -> Result<Vec<SiteRule>, Error> {
+        self.run(|db| {
+            db.prepare("SELECT site, max_connections, never_catch FROM site_rules ORDER BY site")?
+                .query_map([], |row| {
+                    Ok(SiteRule {
+                        site: row.get(0)?,
+                        connections: row.get(1)?,
+                        never_catch: row.get(2)?,
+                    })
+                })?
+                .collect()
         })
         .await
-        .map(Option::flatten)
+    }
+
+    /// Replaces the rule for a site, if there is one.
+    pub async fn save_site_rule(&self, rule: SiteRule) -> Result<(), Error> {
+        self.run(move |db| {
+            db.execute(
+                "INSERT INTO site_rules (site, max_connections, never_catch) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (site) DO UPDATE SET max_connections = ?2, never_catch = ?3",
+                params![rule.site, rule.connections, rule.never_catch],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn remove_site_rule(&self, site: String) -> Result<(), Error> {
+        self.run(move |db| {
+            db.execute("DELETE FROM site_rules WHERE site = ?1", [site])?;
+            Ok(())
+        })
+        .await
     }
 
     pub async fn settings(&self) -> Result<Settings, Error> {
@@ -490,6 +698,12 @@ impl Store {
                     APPEARANCE => {
                         settings.appearance = Appearance::parse(&value).unwrap_or_default();
                     }
+                    LANGUAGE => settings.language = Some(value),
+                    AT_ONCE => settings.at_once = value.parse().unwrap_or(settings.at_once),
+                    CONNECTIONS => settings.connections = value.parse().ok(),
+                    SPEED_LIMIT => settings.speed_limit = value.parse().ok(),
+                    LEFT_TYPES => settings.left_types = value,
+                    WINDOW => settings.window = read_place(&value),
                     // From a newer version.
                     _ => {}
                 }
@@ -508,12 +722,32 @@ impl Store {
         let appearance = Some(settings.appearance)
             .filter(|chosen| *chosen != Appearance::default())
             .map(|chosen| chosen.as_str().to_owned());
+        let usual = Settings::default();
+        let at_once = Some(settings.at_once).filter(|count| *count != usual.at_once);
+        let window = settings
+            .window
+            .map(|at| format!("{} {} {} {}", at.x, at.y, at.width, at.height));
         self.run(move |db| {
             let change = db.transaction()?;
             for (name, value) in [
                 (FOLDER, folder),
                 (START_WITHOUT_ASKING, start),
                 (APPEARANCE, appearance),
+                (LANGUAGE, settings.language),
+                (AT_ONCE, at_once.map(|count| count.to_string())),
+                (
+                    CONNECTIONS,
+                    settings.connections.map(|most| most.to_string()),
+                ),
+                (
+                    SPEED_LIMIT,
+                    settings.speed_limit.map(|speed| speed.to_string()),
+                ),
+                (
+                    LEFT_TYPES,
+                    Some(settings.left_types).filter(|types| !types.is_empty()),
+                ),
+                (WINDOW, window),
             ] {
                 match value {
                     Some(value) => change.execute(
@@ -528,18 +762,18 @@ impl Store {
         })
         .await
     }
+}
 
-    pub async fn set_site_connections(&self, site: String, most: Option<u32>) -> Result<(), Error> {
-        self.run(move |db| {
-            db.execute(
-                "INSERT INTO site_rules (site, max_connections) VALUES (?1, ?2)
-                 ON CONFLICT (site) DO UPDATE SET max_connections = ?2",
-                params![site, most],
-            )?;
-            Ok(())
-        })
-        .await
-    }
+/// Reads a window's place, as `save_settings` writes it.
+fn read_place(text: &str) -> Option<Place> {
+    let mut numbers = text.split(' ');
+    let place = Place {
+        x: numbers.next()?.parse().ok()?,
+        y: numbers.next()?.parse().ok()?,
+        width: numbers.next()?.parse().ok()?,
+        height: numbers.next()?.parse().ok()?,
+    };
+    numbers.next().is_none().then_some(place)
 }
 
 impl Drop for Store {
@@ -627,7 +861,7 @@ fn select(rest: &str) -> String {
     format!(
         "SELECT id, url, page_url, folder, wanted_name, file_name, part_name, size, etag,
          last_modified, resumable, state, problem, message, warning, checksum, speed_limit,
-         connections, created_at, finished_at, move_to,
+         connections, created_at, finished_at, move_to, category_id, sort, turn IS NOT NULL,
          (SELECT COALESCE(SUM(written), 0) FROM segments WHERE download_id = downloads.id)
          FROM downloads {rest}"
     )
@@ -659,7 +893,14 @@ fn read(row: &Row) -> rusqlite::Result<Download> {
         created_at: row.get(18)?,
         finished_at: row.get(19)?,
         move_to: row.get::<_, Option<String>>(20)?.map(PathBuf::from),
-        written: unsigned(row.get(21)?),
+        category: row.get(21)?,
+        sort: match row.get(22)? {
+            1 => Sort::Category,
+            2 => Sort::Folder,
+            _ => Sort::Off,
+        },
+        waiting: row.get(23)?,
+        written: unsigned(row.get(24)?),
     })
 }
 
@@ -737,6 +978,17 @@ mod tests {
             folder: Some(dir.path().join("é, 1")),
             start_without_asking: true,
             appearance: Appearance::Dark,
+            language: Some("fr".into()),
+            at_once: 5,
+            connections: Some(16),
+            speed_limit: Some(1 << 20),
+            left_types: "pdf txt".into(),
+            window: Some(Place {
+                x: -1200,
+                y: 40,
+                width: 300,
+                height: 136,
+            }),
         };
         let store = Store::open(&path).unwrap();
         assert_eq!(store.settings().await.unwrap(), Settings::default());
@@ -804,7 +1056,81 @@ mod tests {
                 ("http://a.test/b", 7)
             );
             store.visitor(1).await.unwrap();
+            assert!(!download.waiting && download.category.is_none());
+            assert_eq!(store.categories().await.unwrap().len(), 6);
         }
+    }
+
+    #[tokio::test]
+    async fn removed_categories_stay_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let store = Store::open(&path).unwrap();
+        let first = store.categories().await.unwrap().remove(0);
+        let mut new = NewDownload::new("http://a.test/b", dir.path());
+        new.category = Some(first.id);
+        let id = store.add(new).await.unwrap();
+        assert_eq!(store.get(id).await.unwrap().category, Some(first.id));
+
+        store.remove_category(first.id).await.unwrap();
+        assert_eq!(store.get(id).await.unwrap().category, None);
+        // Someone may still choose one that is gone.
+        store.set_category(id, Some(first.id)).await.unwrap();
+        assert_eq!(store.get(id).await.unwrap().category, None);
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.categories().await.unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn category_names_differ() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("test.db")).unwrap();
+        let mut category = Category {
+            name: "Éxtra".into(),
+            folder: Some(dir.path().join("é")),
+            extensions: "x y".into(),
+            ..Category::default()
+        };
+        category.id = store.save_category(category.clone()).await.unwrap();
+        assert!(store.categories().await.unwrap().contains(&category));
+        category.extensions = "z".into();
+        let same = store.save_category(category.clone()).await.unwrap();
+        assert_eq!(same, category.id);
+        assert_eq!(store.categories().await.unwrap().last(), Some(&category));
+        category.id = 0;
+        category.name = "éxtra".into();
+        let taken = store.save_category(category).await;
+        assert!(matches!(taken, Err(Error::NameTaken)));
+    }
+
+    #[tokio::test]
+    async fn the_queue_keeps_its_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("test.db")).unwrap();
+        let mut ids = Vec::new();
+        for _ in 0..5 {
+            let new = NewDownload::new("http://a.test/b", dir.path());
+            ids.push(store.add(new).await.unwrap());
+        }
+        let [a, b, c, d, done] = ids[..] else {
+            panic!();
+        };
+        store.set_state(done, State::Done, None).await.unwrap();
+        store.queue(vec![a, b, done], false).await.unwrap();
+        store.queue(vec![c, d], true).await.unwrap();
+        let mut order = Vec::new();
+        while let Some(id) = store.next_in_queue().await.unwrap() {
+            assert!(store.get(id).await.unwrap().waiting);
+            order.push(id);
+            store.leave_queue(id).await.unwrap();
+        }
+        assert_eq!(order, [c, d, a, b]);
+        store.queue(vec![a], false).await.unwrap();
+        store.pause_queue().await.unwrap();
+        assert_eq!(store.next_in_queue().await.unwrap(), None);
+        assert_eq!(store.get(a).await.unwrap().state, State::Paused);
+        assert_eq!(store.get(b).await.unwrap().state, State::Queued);
     }
 
     #[test]

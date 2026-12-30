@@ -24,8 +24,8 @@ use tokio::sync::watch;
 
 pub use error::Error;
 pub use model::{
-    Appearance, Checksum, Cookies, Download, Id, NewDownload, Preview, Problem, Progress, Settings,
-    State,
+    Appearance, Category, Checksum, Cookies, DEFAULT_AT_ONCE, Download, Id, NewDownload, Place,
+    Preview, Problem, Progress, Settings, SiteRule, Sort, State, has_type, tidy_types,
 };
 
 use http::{Answer, Question, Visitor};
@@ -44,7 +44,8 @@ const PATIENCE: Duration = Duration::from_secs(15);
 pub struct Config {
     /// Holds the database and lock files.
     pub data_dir: PathBuf,
-    /// Connections for each download, unless it or its site says otherwise.
+    /// Connections for each download, unless the settings, its site or itself
+    /// say otherwise.
     pub connections: u32,
     /// Bytes per second for all downloads together.
     pub speed_limit: Option<u64>,
@@ -203,15 +204,60 @@ impl Engine {
         if self.0.store.pause_requested(id).await? {
             self.0.store.request_pause(id, false).await?;
         }
+        self.0.store.take_turn(id).await?;
         let progress = Job::spawn(self.0.clone(), download, lock);
         Ok(Running { id, progress })
+    }
+
+    /// Puts downloads in the queue, where [`Self::run_queue`] finds them. Leaves
+    /// out those that already run or are finished.
+    pub async fn queue(&self, ids: &[Id]) -> Result<(), Error> {
+        self.put_in_queue(ids, false).await
+    }
+
+    /// Like [`Self::queue`], but before all others.
+    pub async fn queue_first(&self, ids: &[Id]) -> Result<(), Error> {
+        self.put_in_queue(ids, true).await
+    }
+
+    async fn put_in_queue(&self, ids: &[Id], first: bool) -> Result<(), Error> {
+        // Held until they are in the queue, so none of them starts meanwhile.
+        let mut locks = Vec::new();
+        for &id in ids {
+            if let Some(lock) = Lock::try_take(&self.0.locks, id)? {
+                locks.push((id, lock));
+            }
+        }
+        let free = locks.iter().map(|(id, _)| *id).collect();
+        self.0.store.queue(free, first).await
+    }
+
+    /// Starts what waits in the queue, until `most` downloads run in this
+    /// process.
+    pub async fn run_queue(&self, most: u32) -> Result<Vec<Running>, Error> {
+        let mut started = Vec::new();
+        while self.0.active.lock().unwrap().len() < most as usize {
+            let Some(id) = self.0.store.next_in_queue().await? else {
+                break;
+            };
+            match self.start(id).await {
+                Ok(running) => started.push(running),
+                Err(error) => {
+                    tracing::warn!(id, %error, "a download in the queue can't start");
+                    self.0.store.leave_queue(id).await?;
+                }
+            }
+        }
+        Ok(started)
     }
 
     /// Every download, oldest first.
     pub async fn list(&self) -> Result<Vec<Download>, Error> {
         let mut downloads = self.0.store.list().await?;
         for download in &mut downloads {
-            if download.state.is_active() && !Lock::is_taken(&self.0.locks, download.id) {
+            if download.waiting {
+                download.state = State::Queued;
+            } else if download.state.is_active() && !Lock::is_taken(&self.0.locks, download.id) {
                 download.state = State::Paused;
                 download.problem = Some(Problem::Interrupted);
                 download.message = Some("Oxihaul stopped before this finished.".into());
@@ -228,6 +274,7 @@ impl Engine {
     /// is saved.
     pub async fn pause(&self, id: Id) -> Result<(), Error> {
         let (_lock, download) = self.take_over(id).await?;
+        self.0.store.leave_queue(id).await?;
         // Keep the reason if it stopped by itself.
         if download.state == State::Queued || download.state.is_active() {
             self.0.store.set_state(id, State::Paused, None).await?;
@@ -327,23 +374,107 @@ impl Engine {
         Ok(())
     }
 
-    /// Sets the most connections for one site, such as `example.com`.
-    pub async fn set_site_connections(&self, site: &str, most: Option<u32>) -> Result<(), Error> {
-        let site = site.trim().to_lowercase();
-        self.0.store.set_site_connections(site, most).await
+    /// Every rule for a site, by name.
+    pub async fn site_rules(&self) -> Result<Vec<SiteRule>, Error> {
+        self.0.store.site_rules().await
     }
 
-    /// Pauses everything in this process, for a clean exit.
+    /// Adds a rule, or replaces the one for the same site. The site may be a
+    /// whole link. Returns how it was understood.
+    pub async fn save_site_rule(&self, mut rule: SiteRule) -> Result<SiteRule, Error> {
+        rule.site = http::site(&rule.site).ok_or(Error::BadSite)?;
+        rule.connections = rule.connections.map(|most| most.clamp(1, MAX_CONNECTIONS));
+        self.0.store.save_site_rule(rule.clone()).await?;
+        Ok(rule)
+    }
+
+    pub async fn remove_site_rule(&self, site: &str) -> Result<(), Error> {
+        self.0.store.remove_site_rule(site.to_owned()).await
+    }
+
+    /// Whether the user wants this file to stay with the browser.
+    /// `content_disposition` is what the server said about it.
+    pub async fn is_left_to_browser(
+        &self,
+        url: &str,
+        name: Option<&str>,
+        content_disposition: Option<&str>,
+    ) -> Result<bool, Error> {
+        let url = http::parse_link(url)?;
+        if self
+            .0
+            .rule_for(&url)
+            .await?
+            .is_some_and(|rule| rule.never_catch)
+        {
+            return Ok(true);
+        }
+        let types = self.0.store.settings().await?.left_types;
+        let name = match name {
+            Some(name) => names::sanitize(name),
+            None => names::from_response(content_disposition.map(str::as_bytes), &url),
+        };
+        Ok(has_type(&name, &types))
+    }
+
+    /// Every category, in the order in which they are tried.
+    pub async fn categories(&self) -> Result<Vec<Category>, Error> {
+        self.0.store.categories().await
+    }
+
+    /// Adds a category or changes one. Downloads already in the list stay where
+    /// they are.
+    pub async fn save_category(&self, mut category: Category) -> Result<Id, Error> {
+        category.name = category.name.trim().to_owned();
+        if category.name.is_empty() {
+            return Err(Error::NoName);
+        }
+        category.extensions = tidy_types(&category.extensions);
+        self.0.store.save_category(category).await
+    }
+
+    /// Removes a category. Its downloads and files stay.
+    pub async fn remove_category(&self, id: Id) -> Result<(), Error> {
+        self.0.store.remove_category(id).await
+    }
+
+    /// Changes the category of a download. Its file stays where it is.
+    pub async fn set_category(&self, id: Id, category: Option<Id>) -> Result<(), Error> {
+        self.0.store.set_category(id, category).await
+    }
+
+    /// Stops everything in this process, for an exit that isn't the end: the
+    /// downloads are first in the queue at the next start.
+    pub async fn suspend(&self) -> Result<(), Error> {
+        let ids = self.pause_running().await?;
+        // Only those that this stopped, and not one that finished or failed.
+        let mut stopped = Vec::new();
+        for id in ids {
+            let download = self.0.store.get(id).await?;
+            if download.state == State::Paused && download.problem.is_none() {
+                stopped.push(id);
+            }
+        }
+        self.queue_first(&stopped).await
+    }
+
+    /// Pauses everything in this process and in the queue.
     pub async fn pause_all(&self) -> Result<(), Error> {
-        let ids: Vec<Id> = self.0.active.lock().unwrap().keys().copied().collect();
+        self.0.store.pause_queue().await?;
+        self.pause_running().await.map(drop)
+    }
+
+    async fn pause_running(&self) -> Result<Vec<Id>, Error> {
+        let mut ids: Vec<Id> = self.0.active.lock().unwrap().keys().copied().collect();
+        ids.sort_unstable();
         // Ask all of them first, so they stop at the same time.
         for id in &ids {
             self.stop_here(*id);
         }
-        for id in ids {
-            self.pause(id).await?;
+        for id in &ids {
+            self.pause(*id).await?;
         }
-        Ok(())
+        Ok(ids)
     }
 
     fn stop_here(&self, id: Id) -> bool {
@@ -381,6 +512,18 @@ impl Engine {
                 Err(error)
             }
         }
+    }
+}
+
+impl Inner {
+    /// The rule that fits a link best: one for `files.a.com` before `a.com`.
+    async fn rule_for(&self, url: &reqwest::Url) -> Result<Option<SiteRule>, Error> {
+        let host = url.host_str().unwrap_or_default();
+        let rules = self.store.site_rules().await?;
+        Ok(rules
+            .into_iter()
+            .filter(|rule| rule.covers(host))
+            .max_by_key(|rule| rule.site.len()))
     }
 }
 

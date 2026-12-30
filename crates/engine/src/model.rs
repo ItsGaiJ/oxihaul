@@ -111,6 +111,9 @@ pub struct NewDownload {
     pub speed_limit: Option<u64>,
     /// Most connections for this download.
     pub connections: Option<u32>,
+    pub category: Option<Id>,
+    /// What the file's type decides, once its name is known.
+    pub sort: Sort,
 }
 
 impl NewDownload {
@@ -125,8 +128,21 @@ impl NewDownload {
             checksum: None,
             speed_limit: None,
             connections: None,
+            category: None,
+            sort: Sort::Off,
         }
     }
+}
+
+/// What the type of a new file still decides.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sort {
+    #[default]
+    Off,
+    /// The category, if none is chosen yet.
+    Category,
+    /// The same, and the category's folder counts instead of the chosen one.
+    Folder,
 }
 
 /// What a server says about a link before anything is downloaded.
@@ -149,14 +165,113 @@ stored_enum! {
     }
 }
 
+/// Downloads from the queue that may run at the same time, at first.
+pub const DEFAULT_AT_ONCE: u32 = 3;
+
 /// What the user chose in the settings.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     /// Where files go. `None` means the system's own download folder.
     pub folder: Option<PathBuf>,
     /// Download new links right away instead of asking first.
     pub start_without_asking: bool,
     pub appearance: Appearance,
+    /// A code such as `fr`. `None` means the language of the system.
+    pub language: Option<String>,
+    /// How many downloads run before the next ones in the queue have to wait.
+    pub at_once: u32,
+    /// Connections for each file. `None` means [`Config::connections`].
+    ///
+    /// [`Config::connections`]: crate::Config::connections
+    pub connections: Option<u32>,
+    /// Bytes per second for all downloads together.
+    pub speed_limit: Option<u64>,
+    /// File types that stay with the browser, as in [`Category::extensions`].
+    pub left_types: String,
+    /// Where the main window was.
+    pub window: Option<Place>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            folder: None,
+            start_without_asking: false,
+            appearance: Appearance::default(),
+            language: None,
+            at_once: DEFAULT_AT_ONCE,
+            connections: None,
+            speed_limit: None,
+            left_types: String::new(),
+            window: None,
+        }
+    }
+}
+
+/// A window's place on the screen and its size, in pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// A group of downloads, chosen by file type.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Category {
+    /// 0 for a new one.
+    pub id: Id,
+    pub name: String,
+    /// `None` means the usual folder.
+    pub folder: Option<PathBuf>,
+    /// File types without their dot, such as `mp4 mkv`.
+    pub extensions: String,
+}
+
+impl Category {
+    pub fn fits(&self, file_name: &str) -> bool {
+        has_type(file_name, &self.extensions)
+    }
+}
+
+/// Whether a file has one of the types in a list from [`tidy_types`].
+pub fn has_type(file_name: &str, types: &str) -> bool {
+    file_name.rsplit_once('.').is_some_and(|(name, kind)| {
+        !name.is_empty()
+            && !kind.is_empty()
+            && types.split(' ').any(|one| one.eq_ignore_ascii_case(kind))
+    })
+}
+
+/// Brings a list that someone typed, such as `*.MP4, .mkv`, into one form.
+pub fn tidy_types(text: &str) -> String {
+    let mut types: Vec<String> = Vec::new();
+    for one in text.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';')) {
+        let one = one.trim_start_matches(['*', '.']).to_lowercase();
+        if !one.is_empty() && !types.contains(&one) {
+            types.push(one);
+        }
+    }
+    types.join(" ")
+}
+
+/// What the user wants for one site and everything under it: a rule for
+/// `example.com` also counts for `files.example.com`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SiteRule {
+    pub site: String,
+    /// Most connections for each file.
+    pub connections: Option<u32>,
+    /// Leave its downloads to the browser.
+    pub never_catch: bool,
+}
+
+impl SiteRule {
+    pub(crate) fn covers(&self, host: &str) -> bool {
+        host.strip_suffix(&self.site)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+    }
 }
 
 /// A download as stored in the database.
@@ -188,12 +303,26 @@ pub struct Download {
     pub checksum: Option<Checksum>,
     pub speed_limit: Option<u64>,
     pub connections: Option<u32>,
+    pub category: Option<Id>,
+    pub(crate) sort: Sort,
+    /// Whether it is in the queue, and starts by itself when it's its turn.
+    pub waiting: bool,
     /// Seconds since 1970.
     pub created_at: i64,
     pub finished_at: Option<i64>,
 }
 
 impl Download {
+    /// The name of the file. Before it is known, the one that its link suggests.
+    pub fn likely_name(&self) -> String {
+        let known = self.file_name.as_ref().or(self.wanted_name.as_ref());
+        known.cloned().unwrap_or_else(|| {
+            crate::http::parse_link(&self.url)
+                .map(|url| crate::names::from_response(None, &url))
+                .unwrap_or_default()
+        })
+    }
+
     pub fn path(&self) -> Option<PathBuf> {
         Some(self.folder.join(self.file_name.as_ref()?))
     }
@@ -292,6 +421,27 @@ mod tests {
         for &problem in Problem::ALL {
             assert_eq!(Problem::parse(problem.as_str()), Some(problem));
         }
+    }
+
+    #[test]
+    fn file_types_can_be_typed_in_any_form() {
+        assert_eq!(tidy_types(" *.MP4, .mkv;mp4  7z\n"), "mp4 mkv 7z");
+        assert_eq!(tidy_types(" , . *. "), "");
+        assert!(has_type("a.b.MKV", "mp4 mkv"));
+        for name in ["mkv", ".mkv", "a.mk", "a", "a."] {
+            assert!(!has_type(name, "mp4 mkv"), "{name}");
+        }
+        assert!(!has_type("a.", ""));
+    }
+
+    #[test]
+    fn a_rule_covers_the_sites_under_it() {
+        let rule = SiteRule {
+            site: "a.test".into(),
+            ..SiteRule::default()
+        };
+        assert!(rule.covers("a.test") && rule.covers("files.a.test"));
+        assert!(!rule.covers("ba.test") && !rule.covers("a.test.com"));
     }
 
     #[test]

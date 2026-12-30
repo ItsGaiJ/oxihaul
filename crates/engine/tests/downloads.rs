@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use oxihaul_engine::{
-    Config, Cookies, Engine, Error, Id, NewDownload, Problem, Progress, Running, State,
+    Category, Config, Cookies, Engine, Error, Id, NewDownload, Problem, Progress, Running,
+    Settings, SiteRule, Sort, State,
 };
 use oxihaul_test_server::{Behaviour, TestServer};
 use tempfile::TempDir;
@@ -171,8 +172,13 @@ async fn several_connections() {
 #[tokio::test]
 async fn site_rules_limit_connections() {
     let test = Setup::new().await;
-    let sites = test.engine.set_site_connections("127.0.0.1", Some(2));
-    sites.await.unwrap();
+    let rule = SiteRule {
+        site: "http://127.0.0.1/a".into(),
+        connections: Some(2),
+        never_catch: false,
+    };
+    let saved = test.engine.save_site_rule(rule).await.unwrap();
+    assert_eq!(saved.site, "127.0.0.1");
     let file = Behaviour {
         speed: Some(5 * MB),
         ..Behaviour::new(10 * MB)
@@ -1002,4 +1008,194 @@ async fn bad_links_are_refused() {
         let new = NewDownload::new(link, &test.files);
         assert!(matches!(test.engine.add(new).await, Err(Error::BadLink)));
     }
+}
+
+/// A download that lasts until its speed is changed.
+fn endless() -> Behaviour {
+    Behaviour {
+        speed: Some(20_000),
+        ..Behaviour::new(3 * MB)
+    }
+}
+
+#[tokio::test]
+async fn the_settings_choose_the_connections() {
+    let test = Setup::new().await;
+    let settings = Settings {
+        connections: Some(1),
+        ..Settings::default()
+    };
+    test.engine.save_settings(settings).await.unwrap();
+    let file = Behaviour {
+        speed: Some(5 * MB),
+        ..Behaviour::new(8 * MB)
+    };
+    let (_, done) = test.get("/a.bin", &file).await;
+    assert_done(&done);
+    assert_eq!(test.server.stats("/a.bin").requests.len(), 1);
+}
+
+#[tokio::test]
+async fn the_queue_starts_the_next_when_one_ends() {
+    let test = Setup::new().await;
+    let mut ids = Vec::new();
+    for path in ["/a", "/b", "/c"] {
+        let new = test.new_download(path, &endless());
+        ids.push(test.engine.add(new).await.unwrap());
+    }
+    // Added, but nobody said when.
+    assert!(test.engine.run_queue(2).await.unwrap().is_empty());
+
+    test.engine.queue(&ids).await.unwrap();
+    let mut running = test.engine.run_queue(2).await.unwrap();
+    assert_eq!(
+        running.iter().map(|one| one.id).collect::<Vec<_>>(),
+        ids[..2]
+    );
+    assert!(test.engine.run_queue(2).await.unwrap().is_empty());
+    let list = test.engine.list().await.unwrap();
+    assert_eq!((list[2].state, list[2].waiting), (State::Queued, true));
+    // Those that run already don't go back.
+    test.engine.queue(&ids).await.unwrap();
+    assert!(!test.engine.list().await.unwrap()[0].waiting);
+
+    test.server.change("/a", |file| file.speed = None);
+    assert_done(&running.remove(0).ended().await);
+    let next = test.engine.run_queue(2).await.unwrap();
+    assert_eq!((next.len(), next[0].id), (1, ids[2]));
+
+    test.engine.pause_all().await.unwrap();
+    for download in &test.engine.list().await.unwrap()[1..] {
+        assert_eq!((download.state, download.waiting), (State::Paused, false));
+    }
+}
+
+#[tokio::test]
+async fn the_user_can_go_before_the_queue_and_leave_it() {
+    let test = Setup::new().await;
+    let mut ids = Vec::new();
+    for path in ["/a", "/b", "/c", "/d"] {
+        let new = test.new_download(path, &endless());
+        ids.push(test.engine.add(new).await.unwrap());
+    }
+    test.engine.queue(&ids).await.unwrap();
+    // One runs because the user wants it now, and counts too.
+    let now = test.engine.start(ids[3]).await.unwrap();
+    assert!(test.engine.run_queue(1).await.unwrap().is_empty());
+    test.engine.pause(ids[0]).await.unwrap();
+    test.engine.queue_first(&[ids[2]]).await.unwrap();
+    test.engine.pause(now.id).await.unwrap();
+    now.ended().await;
+    let next = test.engine.run_queue(1).await.unwrap();
+    assert_eq!(next[0].id, ids[2]);
+    let list = test.engine.list().await.unwrap();
+    assert_eq!((list[0].state, list[0].waiting), (State::Paused, false));
+    assert!(list[1].waiting);
+    test.engine.pause_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn suspended_downloads_come_first_at_the_next_start() {
+    let test = Setup::new().await;
+    let mut ids = Vec::new();
+    for path in ["/a", "/b", "/c"] {
+        let new = test.new_download(path, &endless());
+        ids.push(test.engine.add(new).await.unwrap());
+    }
+    test.engine.queue(&ids).await.unwrap();
+    let running = test.engine.run_queue(2).await.unwrap();
+    test.engine.suspend().await.unwrap();
+    for one in running {
+        assert_eq!(one.ended().await.state, State::Paused);
+    }
+    let again = Engine::open(test.config.clone()).unwrap();
+    let running = again.run_queue(3).await.unwrap();
+    assert_eq!(running.iter().map(|one| one.id).collect::<Vec<_>>(), ids);
+    again.pause_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn new_files_go_to_the_folder_of_their_category() {
+    let test = Setup::new().await;
+    let folder = test.files.join("films");
+    let mut categories = test.engine.categories().await.unwrap();
+    let video = &mut categories[0];
+    video.folder = Some(folder.clone());
+    video.extensions = "*.MP4, webm".into();
+    test.engine.save_category(video.clone()).await.unwrap();
+    let video = video.id;
+
+    let named = |name: &str| Behaviour {
+        content_disposition: Some(format!("attachment; filename=\"{name}\"")),
+        ..Behaviour::new(MB)
+    };
+    let mut seen = Vec::new();
+    for (path, name, sort) in [
+        ("/a", "a.mp4", Sort::Folder),
+        ("/b", "b.xyz", Sort::Folder),
+        ("/c", "c.mp4", Sort::Category),
+        ("/d", "d.mp4", Sort::Off),
+    ] {
+        let mut new = test.new_download(path, &named(name));
+        new.sort = sort;
+        let running = test.begin(new).await;
+        let id = running.id;
+        assert_done(&running.ended().await);
+        let download = test.engine.get(id).await.unwrap();
+        assert!(download.path().unwrap().exists());
+        seen.push((download.category, download.folder));
+    }
+    let files = test.files.clone();
+    let expected = [
+        (Some(video), folder),
+        (None, files.clone()),
+        // Someone already chose the folder.
+        (Some(video), files.clone()),
+        (None, files),
+    ];
+    assert_eq!(seen, expected);
+}
+
+#[tokio::test]
+async fn some_downloads_stay_with_the_browser() {
+    let test = Setup::new().await;
+    let settings = Settings {
+        left_types: "pdf txt".into(),
+        ..Settings::default()
+    };
+    test.engine.save_settings(settings).await.unwrap();
+    for (site, never_catch) in [("a.test", true), ("good.a.test", false)] {
+        let rule = SiteRule {
+            site: site.into(),
+            connections: None,
+            never_catch,
+        };
+        test.engine.save_site_rule(rule).await.unwrap();
+    }
+    for (url, name, said, left) in [
+        ("http://a.test/a.zip", None, None, true),
+        ("http://files.a.test/a.zip", None, None, true),
+        // The rule for the smaller part of the site wins.
+        ("http://x.good.a.test/a.zip", None, None, false),
+        ("http://b.test/a.PDF?x=1", None, None, true),
+        ("http://b.test/a.zip", None, None, false),
+        ("http://b.test/a.zip", Some("a.txt"), None, true),
+        (
+            "http://b.test/a",
+            None,
+            Some("attachment; filename=b.pdf"),
+            true,
+        ),
+    ] {
+        let answer = test.engine.is_left_to_browser(url, name, said).await;
+        assert_eq!(answer.unwrap(), left, "{url} {name:?} {said:?}");
+    }
+    let bad = SiteRule {
+        site: "two words".into(),
+        ..SiteRule::default()
+    };
+    let refused = test.engine.save_site_rule(bad).await;
+    assert!(matches!(refused, Err(Error::BadSite)));
+    let nameless = test.engine.save_category(Category::default()).await;
+    assert!(matches!(nameless, Err(Error::NoName)));
 }

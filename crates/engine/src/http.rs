@@ -32,6 +32,21 @@ pub fn parse_link(text: &str) -> Result<Url, Error> {
         .ok_or(Error::BadLink)
 }
 
+/// The name of a site, from what someone typed: a name or a whole link.
+pub fn site(text: &str) -> Option<String> {
+    let text = text.trim();
+    let link = if text.contains("://") {
+        text.to_owned()
+    } else {
+        format!("http://{text}")
+    };
+    let url = parse_link(&link).ok()?;
+    let host = url.host_str()?.trim_end_matches('.');
+    // Most people mean the whole site.
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    (!host.is_empty()).then(|| host.to_owned())
+}
+
 /// Who is asking. Some servers only give a file to the program that found it.
 #[derive(Clone, Default)]
 pub struct Visitor {
@@ -287,6 +302,22 @@ mod tests {
             "http://",
         ] {
             assert!(parse_link(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn finds_the_name_of_a_site() {
+        for (text, name) in [
+            (" Example.com ", Some("example.com")),
+            ("https://www.example.com/a?b", Some("example.com")),
+            ("files.example.com:8080", Some("files.example.com")),
+            ("bücher.example", Some("xn--bcher-kva.example")),
+            ("127.0.0.1", Some("127.0.0.1")),
+            ("", None),
+            ("two words", None),
+            ("ftp://example.com", None),
+        ] {
+            assert_eq!(site(text).as_deref(), name, "{text}");
         }
     }
 
