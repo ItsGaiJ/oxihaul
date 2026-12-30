@@ -9,17 +9,25 @@
 mod backend;
 mod browser;
 mod instance;
+mod menu;
 mod ui;
+mod update;
 mod view;
+mod words;
 
 use std::error::Error;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::Parser;
 use oxihaul_engine::{Config, Engine};
+use oxihaul_protocol::Request;
+
+/// The picture in notifications, in the data folder.
+const ICON: &str = "icon.png";
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -33,6 +41,16 @@ struct Options {
     /// Pause all downloads and end the running app
     #[arg(long, conflicts_with = "tray")]
     quit: bool,
+    /// End the running app, and go on with its downloads at the next start
+    #[arg(long, conflicts_with_all = ["tray", "quit"])]
+    suspend: bool,
+    /// Tell Firefox where the bridge is, without starting
+    #[arg(long, conflicts_with_all = ["tray", "quit", "suspend", "unregister"])]
+    register: bool,
+    /// Take back what Oxihaul set outside its own folders: starting at login,
+    /// its name for notifications and its place in Firefox
+    #[arg(long, conflicts_with_all = ["tray", "quit", "suspend"])]
+    unregister: bool,
     /// Folder for the database, instead of the usual one. Firefox keeps using
     /// the app with the usual one
     #[arg(long, env = "OXIHAUL_DATA_DIR", value_name = "FOLDER")]
@@ -55,7 +73,8 @@ fn main() -> ExitCode {
             eprintln!("Error: {error}");
             if !quiet {
                 // There's no console to read the error from.
-                let _ = oxihaul_platform::notify("Oxihaul can't start", &error.to_string());
+                let title = words::tr("Oxihaul can't start");
+                let _ = oxihaul_platform::notify(&title, &error.to_string());
             }
             ExitCode::FAILURE
         }
@@ -69,7 +88,16 @@ fn run(options: Options) -> Result<()> {
     };
     fs::create_dir_all(&data_dir)?;
     if options.quit {
-        return instance::quit(&data_dir);
+        return instance::end(&data_dir, &Request::Quit);
+    }
+    if options.suspend {
+        return instance::end(&data_dir, &Request::Suspend);
+    }
+    if options.register {
+        return browser::register(&data_dir);
+    }
+    if options.unregister {
+        return unregister(&data_dir);
     }
     let Some(instance) = instance::claim(&data_dir, !options.tray)? else {
         return Ok(());
@@ -80,9 +108,15 @@ fn run(options: Options) -> Result<()> {
         tracing::info!("no notifications: {error}");
     }
     // At every start, in case the app has moved.
-    if usual && let Err(error) = browser::register(&data_dir) {
-        tracing::warn!("Firefox can't reach Oxihaul: {error}");
+    if usual {
+        if let Err(error) = browser::register(&data_dir) {
+            tracing::warn!("Firefox can't reach Oxihaul: {error}");
+        }
+        if let Err(error) = oxihaul_platform::repair_autostart() {
+            tracing::debug!("starting at login wasn't checked: {error}");
+        }
     }
+    update::clean_up(&data_dir);
 
     slint::BackendSelector::new()
         .backend_name("winit".into())
@@ -98,9 +132,17 @@ fn run(options: Options) -> Result<()> {
     };
     let (commands, receiver) = tokio::sync::mpsc::unbounded_channel();
     let settings = runtime.block_on(engine.settings())?;
-    ui::start(commands.clone(), settings)?;
-    runtime.spawn(backend::run(engine, receiver, !options.no_notifications));
-    let _lock = instance.serve(commands);
+    let lists = runtime.block_on(backend::lists(&engine))?;
+    words::choose(settings.language.as_deref());
+    ui::start(commands.clone(), settings.clone(), lists)?;
+    runtime.spawn(backend::run(
+        engine,
+        receiver,
+        settings,
+        data_dir,
+        !options.no_notifications,
+    ));
+    let lock = instance.serve(commands);
     if !options.tray {
         ui::open()?;
     }
@@ -108,11 +150,36 @@ fn run(options: Options) -> Result<()> {
     slint::run_event_loop_until_quit()?;
     ui::stop();
     runtime.shutdown_timeout(Duration::from_secs(2));
+    drop(lock);
+    Ok(())
+}
+
+/// The opposite of what a start does. Leaves the settings and the list alone.
+fn unregister(data_dir: &Path) -> Result<()> {
+    let results = [
+        oxihaul_platform::set_autostart(false),
+        oxihaul_platform::remove_notifications(),
+        oxihaul_platform::unregister_bridge(oxihaul_protocol::BRIDGE),
+    ];
+    for result in results {
+        match result {
+            // Then there's nothing to take back either.
+            Ok(()) | Err(oxihaul_platform::Error::Unsupported(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    // Only Firefox and the notifications read these.
+    for name in ["firefox.json", ICON] {
+        match fs::remove_file(data_dir.join(name)) {
+            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
+    }
     Ok(())
 }
 
 fn set_up_notifications(data_dir: &Path) -> Result<()> {
-    let icon = data_dir.join("icon.png");
+    let icon = data_dir.join(ICON);
     if !icon.exists() {
         fs::write(&icon, include_bytes!("../assets/icon.png"))?;
     }

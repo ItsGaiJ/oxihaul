@@ -7,6 +7,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 license = "GPL-3.0-or-later"
+repository = "https://github.com/ItsGaiJ/oxihaul"
 publish = false
 
 [workspace.dependencies]
@@ -55,6 +56,12 @@ unsafe_code = "deny"
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
+
+# Smaller programs, for longer builds.
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = true
 
 # Line numbers in crash reports are enough, and the build folder stays small.
 [profile.dev]

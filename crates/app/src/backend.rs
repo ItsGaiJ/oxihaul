@@ -5,21 +5,25 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::Duration;
 
 use jiff::ZonedDateTime;
 use oxihaul_engine::{
-    Cookies, Download, Engine, Id, NewDownload, Problem, Progress, Running, Settings, State,
+    Category, Cookies, Download, Engine, Error, Id, NewDownload, Problem, Progress, Running,
+    Settings, SiteRule, Sort, State,
 };
 use oxihaul_protocol::BrowserDownload;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout};
 
-use crate::ui::{self, Question, Row};
+use crate::ui::{self, News, Question, Row, Ui};
+use crate::update::{self, Version};
 use crate::view;
+use crate::words::{self, tr};
 
 /// How often the window is updated while something downloads here.
 const FAST: Duration = Duration::from_millis(250);
@@ -28,6 +32,8 @@ const FAST: Duration = Duration::from_millis(250);
 const CATCHING: Duration = Duration::from_secs(8);
 /// How often the database is read again, for changes by the command line.
 const SLOW: Duration = Duration::from_secs(1);
+/// Longest time that an installer may take to end this app.
+const INSTALLING: Duration = Duration::from_secs(120);
 
 /// What the user can do.
 #[derive(Debug)]
@@ -37,19 +43,29 @@ pub enum Command {
     Closed,
     /// Asks a server what is behind a link.
     Look(String),
-    /// Downloads a link into a folder.
-    Add(String, PathBuf),
+    /// Downloads a link now, or when it's its turn in the queue.
+    Add(NewDownload, When),
     /// Takes over a download from the browser, if the server agrees. The answer
     /// must be followed by one of the next two.
     Catch(BrowserDownload, mpsc::Sender<Result<Id, String>>),
     /// The browser knows that its download is here now.
     Keep(Id),
     /// The user wants a download from the browser, and its file in this folder.
-    Accept(Id, PathBuf),
+    Accept(Id, PathBuf, Option<Id>),
     /// The browser went on without waiting for the answer.
     GiveBack(Id),
     Save(Settings),
+    SaveCategory(Category),
+    RemoveCategory(Id),
+    /// Saves a rule. Its site may have been another one before.
+    SaveSite(SiteRule, Option<String>),
+    RemoveSite(String),
+    SetCategory(Id, Option<Id>),
+    /// Starts it now, even if others have to wait.
     Resume(Id),
+    /// Puts it before the others in the queue.
+    QueueFirst(Id),
+    ReplaceLink(Id, String),
     Restart(Id),
     Pause(Id),
     /// Leaves a finished file where it is.
@@ -61,8 +77,35 @@ pub enum Command {
     CopyLink(Id),
     PauseAll,
     ResumeAll,
-    Limit(Option<u64>),
+    CheckUpdate,
+    InstallUpdate(Version),
+    OpenPage(&'static str),
+    /// Opens a file that came with the app.
+    OpenOwn(PathBuf),
+    /// Pauses everything and ends the app.
     Quit,
+    /// Ends the app. The next start goes on with its downloads.
+    Suspend,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum When {
+    Now,
+    Queued,
+}
+
+/// What the user can make and change in the settings.
+#[derive(Clone, Debug, Default)]
+pub struct Lists {
+    pub categories: Vec<Category>,
+    pub sites: Vec<SiteRule>,
+}
+
+pub async fn lists(engine: &Engine) -> Result<Lists, Error> {
+    Ok(Lists {
+        categories: engine.categories().await?,
+        sites: engine.site_rules().await?,
+    })
 }
 
 /// What happened in one of the backend's own tasks.
@@ -72,6 +115,8 @@ enum Event {
     Caught(Caught, mpsc::Sender<Result<Id, String>>),
     Started(Running),
     Ended(Id, Progress),
+    /// Something waits in the queue.
+    Queued,
     /// Something changed in the database.
     Changed,
     Failed(String),
@@ -79,7 +124,10 @@ enum Event {
 
 struct Backend {
     engine: Engine,
+    data_dir: PathBuf,
     events: UnboundedSender<Event>,
+    /// How many downloads run before those in the queue have to wait.
+    at_once: u32,
     notifications: bool,
     window_open: bool,
     running: HashMap<Id, Followed>,
@@ -99,6 +147,8 @@ struct Backend {
 struct Caught {
     running: Running,
     link: String,
+    folder: PathBuf,
+    category: Option<Id>,
     /// Whether the user wants to be asked about it.
     ask: bool,
 }
@@ -111,11 +161,20 @@ struct Followed {
     speed: f64,
 }
 
-pub async fn run(engine: Engine, mut commands: UnboundedReceiver<Command>, notifications: bool) {
+pub async fn run(
+    engine: Engine,
+    mut commands: UnboundedReceiver<Command>,
+    settings: Settings,
+    data_dir: PathBuf,
+    notifications: bool,
+) {
+    engine.set_speed_limit(settings.speed_limit);
     let (sender, mut events) = unbounded_channel();
     let mut backend = Backend {
         engine,
+        data_dir,
         events: sender,
+        at_once: settings.at_once,
         notifications,
         window_open: false,
         running: HashMap::new(),
@@ -136,9 +195,12 @@ pub async fn run(engine: Engine, mut commands: UnboundedReceiver<Command>, notif
     });
     // Go on with what a crash or a shutdown of the computer interrupted.
     backend
-        .resume_where(|download| download.problem == Some(Problem::Interrupted))
+        .queue_where(true, |download| {
+            download.problem == Some(Problem::Interrupted)
+        })
         .await;
-    loop {
+    backend.run_queue().await;
+    let suspend = loop {
         let wait = if backend.running.is_empty() {
             SLOW
         } else {
@@ -146,17 +208,29 @@ pub async fn run(engine: Engine, mut commands: UnboundedReceiver<Command>, notif
         };
         tokio::select! {
             command = commands.recv() => match command {
-                Some(Command::Quit) | None => break,
+                Some(Command::Quit) | None => break false,
+                Some(Command::Suspend) => break true,
                 Some(command) => backend.obey(command).await,
             },
-            Some(event) = events.recv() => backend.react(event),
+            Some(event) = events.recv() => {
+                let next = matches!(event, Event::Ended(..) | Event::Queued);
+                backend.react(event);
+                if next {
+                    backend.run_queue().await;
+                }
+            }
             () = sleep(wait), if backend.window_open => {}
         }
         if backend.window_open {
             backend.show().await;
         }
-    }
-    if let Err(error) = backend.engine.pause_all().await {
+    };
+    let stopped = if suspend {
+        backend.engine.suspend().await
+    } else {
+        backend.engine.pause_all().await
+    };
+    if let Err(error) = stopped {
         tracing::error!("not everything could be paused: {error}");
     }
     let _ = slint::quit_event_loop();
@@ -185,20 +259,67 @@ impl Backend {
             }
             // Not in its own task, so the last change always wins.
             Command::Save(settings) => {
+                engine.set_speed_limit(settings.speed_limit);
+                let more = settings.at_once > self.at_once;
+                self.at_once = settings.at_once;
+                // The language may be another one.
+                self.shown = None;
                 if let Err(error) = engine.save_settings(settings).await {
                     let message = sentence(&error);
                     ui::run(move |ui| ui.show_notice(&message));
                 }
+                if more {
+                    self.run_queue().await;
+                }
             }
-            Command::Add(link, folder) => {
+            Command::SaveCategory(category) => {
+                let saved = engine.save_category(category).await;
+                match saved {
+                    Ok(id) => {
+                        self.send_lists(move |ui| ui.choose_category_with(id)).await;
+                    }
+                    Err(error) => show_problem(&error),
+                }
+            }
+            Command::RemoveCategory(id) => match engine.remove_category(id).await {
+                Ok(()) => {
+                    self.read_at = None;
+                    self.send_lists(|ui| ui.choose_category(0)).await;
+                }
+                Err(error) => show_problem(&error),
+            },
+            Command::SaveSite(rule, before) => match engine.save_site_rule(rule).await {
+                Ok(rule) => {
+                    if let Some(before) = before.filter(|before| *before != rule.site)
+                        && let Err(error) = engine.remove_site_rule(&before).await
+                    {
+                        show_problem(&error);
+                    }
+                    self.send_lists(move |ui| ui.choose_site_with(&rule.site))
+                        .await;
+                }
+                Err(error) => show_problem(&error),
+            },
+            Command::RemoveSite(site) => match engine.remove_site_rule(&site).await {
+                Ok(()) => self.send_lists(|ui| ui.choose_site(0)).await,
+                Err(error) => show_problem(&error),
+            },
+            Command::SetCategory(id, category) => self.spawn(async move {
+                let changed = engine.set_category(id, category).await;
+                changed.map_err(|error| sentence(&error))?;
+                Ok(Event::Changed)
+            }),
+            Command::Add(new, when) => {
                 let events = self.events.clone();
                 self.spawn(async move {
-                    let id = engine
-                        .add(NewDownload::new(link.trim(), folder))
-                        .await
-                        .map_err(|error| sentence(&error))?;
+                    let id = engine.add(new).await.map_err(|error| sentence(&error))?;
                     let _ = events.send(Event::Added(id));
-                    start(&engine, id).await
+                    if when == When::Now {
+                        return start(&engine, id).await;
+                    }
+                    let queued = engine.queue(&[id]).await;
+                    queued.map_err(|error| sentence(&error))?;
+                    Ok(Event::Queued)
                 });
             }
             Command::Catch(download, reply) => {
@@ -215,11 +336,13 @@ impl Backend {
                 });
             }
             Command::Keep(id) => {
-                if let Some(Caught { running, link, ask }) = self.caught.remove(&id) {
+                if let Some(caught) = self.caught.remove(&id) {
+                    let Caught { running, link, .. } = caught;
+                    let (folder, category) = (caught.folder, caught.category);
                     let now = running.progress().borrow().clone();
                     let name = now.file_name.unwrap_or_default();
                     self.react(Event::Added(id));
-                    if ask {
+                    if caught.ask {
                         // It goes on in the meantime: the browser has let go of
                         // it, and some links work only once.
                         self.asking.insert(id, None);
@@ -230,6 +353,8 @@ impl Backend {
                                 link,
                                 name,
                                 size,
+                                folder,
+                                category,
                             });
                         });
                     } else {
@@ -240,11 +365,13 @@ impl Backend {
                     self.react(Event::Started(running));
                 }
             }
-            Command::Accept(id, folder) => {
+            Command::Accept(id, folder, category) => {
                 if let Some((title, text)) = self.asking.remove(&id).flatten() {
                     self.notify(title, text);
                 }
                 self.spawn(async move {
+                    let chosen = engine.set_category(id, category).await;
+                    chosen.map_err(|error| sentence(&error))?;
                     let moved = engine.set_folder(id, &folder).await;
                     moved.map_err(|error| sentence(&error))?;
                     Ok(Event::Changed)
@@ -255,6 +382,16 @@ impl Backend {
                 self.remove(id, true);
             }
             Command::Resume(id) => self.start(id),
+            Command::QueueFirst(id) => self.spawn(async move {
+                let queued = engine.queue_first(&[id]).await;
+                queued.map_err(|error| sentence(&error))?;
+                Ok(Event::Queued)
+            }),
+            Command::ReplaceLink(id, link) => self.spawn(async move {
+                let replaced = engine.replace_link(id, link.trim()).await;
+                replaced.map_err(|error| sentence(&error))?;
+                start(&engine, id).await
+            }),
             Command::Restart(id) => self.spawn(async move {
                 engine.restart(id).await.map_err(|error| sentence(&error))?;
                 start(&engine, id).await
@@ -296,28 +433,62 @@ impl Backend {
                 Ok(Event::Changed)
             }),
             Command::ResumeAll => {
-                self.resume_where(|download| {
+                self.queue_where(false, |download| {
                     let stopped = matches!(
                         download.state,
                         State::Queued | State::Paused | State::Failed
                     );
-                    stopped && !view::needs_restart(download.problem)
+                    stopped && !download.waiting && !view::needs_restart(download.problem)
                 })
                 .await;
+                self.run_queue().await;
             }
-            Command::Limit(limit) => engine.set_speed_limit(limit),
+            Command::CheckUpdate => {
+                tokio::spawn(async {
+                    let news = match update::latest().await {
+                        Ok(Some(version)) if version > Version::current() => {
+                            News::Available(version)
+                        }
+                        Ok(Some(_)) => News::Newest,
+                        Ok(None) => News::NoneYet,
+                        Err(message) => News::Failed(message),
+                    };
+                    ui::run(move |ui| ui.show_news(news));
+                });
+            }
+            Command::InstallUpdate(version) => {
+                let data_dir = self.data_dir.clone();
+                tokio::spawn(async move {
+                    let news = match install(&data_dir, version).await {
+                        Ok(()) => {
+                            ui::run(|ui| ui.show_news(News::Installing));
+                            // The installer ends this app long before.
+                            sleep(INSTALLING).await;
+                            News::Failed("The installer didn't start.".into())
+                        }
+                        Err(message) => News::Failed(message),
+                    };
+                    ui::run(move |ui| ui.show_news(news));
+                });
+            }
+            Command::OpenPage(link) => {
+                self.spawn(open(move || oxihaul_platform::open_page(link)));
+            }
+            Command::OpenOwn(file) => {
+                self.spawn(open(move || oxihaul_platform::open_file(&file)));
+            }
             // Handled by the caller.
-            Command::Quit => {}
+            Command::Quit | Command::Suspend => {}
         }
     }
 
     fn react(&mut self, event: Event) {
         self.read_at = None;
         match event {
-            Event::Changed => {}
+            Event::Changed | Event::Queued => {}
             Event::Added(id) => {
                 let id = i32::try_from(id).unwrap_or(i32::MAX);
-                ui::run(move |ui| ui.choose(id));
+                ui::run(move |ui| ui.choose_new(id));
             }
             Event::Caught(caught, reply) => {
                 let id = caught.running.id;
@@ -366,6 +537,7 @@ impl Backend {
 
     fn notify(&self, title: String, text: String) {
         if self.notifications {
+            let title = words::sentence(&title);
             // Windows can take a moment to show it.
             tokio::task::spawn_blocking(move || {
                 if let Err(error) = oxihaul_platform::notify(&title, &text) {
@@ -397,17 +569,53 @@ impl Backend {
         });
     }
 
-    async fn resume_where(&self, wanted: impl Fn(&Download) -> bool) {
-        match self.engine.list().await {
-            Ok(downloads) => {
-                for download in downloads.iter().filter(|download| wanted(download)) {
-                    self.start(download.id);
+    /// Puts downloads in the queue, before or after what waits there already.
+    async fn queue_where(&mut self, first: bool, wanted: impl Fn(&Download) -> bool) {
+        self.read_at = None;
+        let queued = async {
+            let downloads = self.engine.list().await?;
+            let ids: Vec<Id> = downloads
+                .iter()
+                .filter(|download| wanted(download))
+                .map(|download| download.id)
+                .collect();
+            if first {
+                self.engine.queue_first(&ids).await
+            } else {
+                self.engine.queue(&ids).await
+            }
+        };
+        if let Err(error) = queued.await {
+            let message = sentence(&error);
+            ui::run(move |ui| ui.show_notice(&message));
+        }
+    }
+
+    /// Starts what waits in the queue, if there's room.
+    async fn run_queue(&mut self) {
+        match self.engine.run_queue(self.at_once).await {
+            Ok(started) => {
+                for running in started {
+                    self.react(Event::Started(running));
                 }
             }
             Err(error) => {
                 let message = sentence(&error);
                 ui::run(move |ui| ui.show_notice(&message));
             }
+        }
+    }
+
+    /// Shows changed lists, and then does something with them.
+    async fn send_lists(&self, then: impl FnOnce(&Rc<Ui>) + Send + 'static) {
+        match lists(&self.engine).await {
+            Ok(lists) => {
+                ui::run(move |ui| {
+                    ui.show_lists(lists);
+                    then(ui);
+                });
+            }
+            Err(error) => show_problem(&error),
         }
     }
 
@@ -478,6 +686,31 @@ impl Followed {
     }
 }
 
+/// Shows in the settings why something there wasn't saved.
+fn show_problem(error: &Error) {
+    let message = sentence(error);
+    ui::run(move |ui| ui.show_problem(&message));
+}
+
+/// Downloads a new version and starts its installer.
+async fn install(data_dir: &Path, version: Version) -> Result<(), String> {
+    let updater = oxihaul_platform::updater().ok_or("This copy can't replace itself.")?;
+    let mut last = 0.0;
+    let show = |loaded: f32| {
+        if loaded - last >= 0.01 {
+            last = loaded;
+            ui::run(move |ui| ui.show_news(News::Loading(version, loaded)));
+        }
+    };
+    let installer = update::download(data_dir, version, updater.file, show).await?;
+    let started = tokio::task::spawn_blocking(move || updater.run(&installer)).await;
+    match started {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(sentence(&error)),
+        Err(_) => Err("Something went wrong.".into()),
+    }
+}
+
 async fn start(engine: &Engine, id: Id) -> Result<Event, String> {
     let running = engine.start(id).await.map_err(|error| sentence(&error))?;
     Ok(Event::Started(running))
@@ -486,6 +719,12 @@ async fn start(engine: &Engine, id: Id) -> Result<Event, String> {
 /// Starts a download from the browser, and waits until its server has given the
 /// same file as to the browser. Otherwise nothing is left of it.
 async fn catch(engine: &Engine, download: BrowserDownload) -> Result<Caught, String> {
+    // Before its server hears anything: some links work only once.
+    let (name, said) = (&download.file_name, &download.disposition);
+    let left = engine.is_left_to_browser(&download.url, name.as_deref(), said.as_deref());
+    if left.await.map_err(|error| sentence(&error))? {
+        return Err("The settings leave this download to the browser.".into());
+    }
     let settings = engine.settings().await.map_err(|error| sentence(&error))?;
     let folder = match settings.folder {
         Some(folder) => folder,
@@ -497,18 +736,24 @@ async fn catch(engine: &Engine, download: BrowserDownload) -> Result<Caught, Str
         cookies: download.cookies.map(Cookies::new),
         user_agent: download.user_agent,
         file_name: download.file_name,
+        sort: Sort::Folder,
         ..NewDownload::new(download.url, folder)
     };
     let id = engine.add(new).await.map_err(|error| sentence(&error))?;
     let problem = match engine.start(id).await {
         Ok(running) => match timeout(CATCHING, works(&running, download.size)).await {
-            Ok(Ok(())) => {
-                return Ok(Caught {
-                    running,
-                    link,
-                    ask: !settings.start_without_asking,
-                });
-            }
+            Ok(Ok(())) => match engine.get(id).await {
+                Ok(sorted) => {
+                    return Ok(Caught {
+                        running,
+                        link,
+                        folder: sorted.folder,
+                        category: sorted.category,
+                        ask: !settings.start_without_asking,
+                    });
+                }
+                Err(error) => sentence(&error),
+            },
             Ok(Err(problem)) => problem,
             Err(_) => "The server didn't answer in time.".into(),
         },
@@ -557,9 +802,10 @@ async fn open(work: impl FnOnce() -> io::Result<()> + Send + 'static) -> Result<
 
 /// What to tell the user about a download that ended, if anything.
 fn notification(progress: &Progress) -> Option<(String, String)> {
-    let name = progress.file_name.as_deref().unwrap_or("A download");
+    let name = progress.file_name.clone();
+    let name = name.unwrap_or_else(|| tr("A download"));
     if progress.state == State::Done {
-        return Some(("Download finished".into(), name.into()));
+        return Some(("Download finished".into(), name));
     }
     // Without a problem, the user paused it.
     progress.problem?;
@@ -567,6 +813,7 @@ fn notification(progress: &Progress) -> Option<(String, String)> {
         .message
         .as_deref()
         .unwrap_or("Something went wrong.");
+    let reason = words::sentence(reason);
     Some(("Download stopped".into(), format!("{name}\n{reason}")))
 }
 

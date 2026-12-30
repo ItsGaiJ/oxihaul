@@ -24,9 +24,29 @@ export struct Row {
     action: Action,
     // Whether removing it also deletes a file.
     unfinished: bool,
+    // In the queue, so it starts by itself.
+    waiting: bool,
+    // 0 for none.
+    category: int,
 }
 
-export struct LimitChoice {
+// What is known about a newer version.
+export enum Update { unknown, checking, newest, none-yet, available, loading, installing, failed }
+
+// One of several things to pick from.
+export struct Choice {
     title: string,
     chosen: bool,
+}
+
+// One line of a menu.
+export struct Entry {
+    title: string,
+    chosen: bool,
+    // Whether it leads to another menu.
+    opens: bool,
+    // Whether a line sets it apart from the ones above.
+    apart: bool,
+    // Its place in the menu.
+    top: length,
 }

@@ -1,0 +1,591 @@
+# French translation of Oxihaul.
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# The windows and the Rust code (src/words.rs) read this file. Each text stays
+# on one line. To add a language, copy the folder and add it to LANGUAGES there.
+msgid ""
+msgstr ""
+"Language: fr\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n > 1);\n"
+
+msgid "A download"
+msgstr "Un téléchargement"
+
+msgid "Oxihaul can't start"
+msgstr "Oxihaul ne peut pas démarrer"
+
+msgid "All"
+msgstr "Tous"
+
+msgid "Other"
+msgstr "Autres"
+
+msgid "By file type"
+msgstr "Selon le type de fichier"
+
+msgid "Asking the server…"
+msgstr "Question au serveur…"
+
+msgid "Its name and size will show here."
+msgstr "Son nom et sa taille s'afficheront ici."
+
+msgid "Only http and https links work."
+msgstr "Seuls les liens http et https fonctionnent."
+
+msgid "None"
+msgstr "Aucune"
+
+msgid "No limit"
+msgstr "Sans limite"
+
+msgid "{} KB/s"
+msgstr "{} Ko/s"
+
+msgid "{} MB/s"
+msgstr "{} Mo/s"
+
+msgid "Size not known"
+msgstr "Taille inconnue"
+
+msgid "New download"
+msgstr "Nouveau téléchargement"
+
+msgid "Waiting"
+msgstr "En attente"
+
+msgid "Not started"
+msgstr "Pas commencé"
+
+msgid "Connecting"
+msgstr "Connexion"
+
+msgid "Finishing"
+msgstr "Finalisation"
+
+msgid "Stopped"
+msgstr "Arrêté"
+
+msgid "Paused"
+msgstr "En pause"
+
+msgid "Retrying"
+msgstr "Nouvel essai"
+
+msgid "Link expired"
+msgstr "Lien expiré"
+
+msgid "Failed"
+msgstr "Échec"
+
+msgid "{} of {}"
+msgstr "{} sur {}"
+
+msgid "{} left"
+msgstr "reste {}"
+
+msgid "Finished {}, {}"
+msgstr "Terminé le {}, {}"
+
+msgid "Added {}, {}"
+msgstr "Ajouté le {}, {}"
+
+msgid "B"
+msgstr "o"
+
+msgid "KB"
+msgstr "Ko"
+
+msgid "MB"
+msgstr "Mo"
+
+msgid "GB"
+msgstr "Go"
+
+msgid "TB"
+msgstr "To"
+
+msgid "."
+msgstr ","
+
+msgid "Jan"
+msgstr "janv."
+
+msgid "Feb"
+msgstr "févr."
+
+msgid "Mar"
+msgstr "mars"
+
+msgid "Apr"
+msgstr "avr."
+
+msgid "May"
+msgstr "mai"
+
+msgid "Jun"
+msgstr "juin"
+
+msgid "Jul"
+msgstr "juil."
+
+msgid "Aug"
+msgstr "août"
+
+msgid "Sep"
+msgstr "sept."
+
+msgid "Oct"
+msgstr "oct."
+
+msgid "Nov"
+msgstr "nov."
+
+msgid "Dec"
+msgstr "déc."
+
+msgid "more than a day"
+msgstr "plus d'un jour"
+
+msgid "Pause"
+msgstr "Pause"
+
+msgid "Start now"
+msgstr "Démarrer maintenant"
+
+msgid "Resume"
+msgstr "Reprendre"
+
+msgid "Move to the front"
+msgstr "Passer en premier"
+
+msgid "Take out of the queue"
+msgstr "Retirer de la file"
+
+msgid "Open file"
+msgstr "Ouvrir le fichier"
+
+msgid "Open folder"
+msgstr "Ouvrir le dossier"
+
+msgid "Copy link"
+msgstr "Copier le lien"
+
+msgid "Replace link…"
+msgstr "Remplacer le lien…"
+
+msgid "Category"
+msgstr "Catégorie"
+
+msgid "Start again…"
+msgstr "Recommencer…"
+
+msgid "Remove…"
+msgstr "Retirer…"
+
+msgid "Remove from list"
+msgstr "Retirer de la liste"
+
+msgid "Delete file…"
+msgstr "Supprimer le fichier…"
+
+msgid "Add link"
+msgstr "Ajouter un lien"
+
+msgid "Add link…"
+msgstr "Ajouter un lien…"
+
+msgid "Remove"
+msgstr "Retirer"
+
+msgid "Menu"
+msgstr "Menu"
+
+msgid "Pause all"
+msgstr "Tout mettre en pause"
+
+msgid "Resume all"
+msgstr "Tout reprendre"
+
+msgid "Show"
+msgstr "Afficher"
+
+msgid "Speed limit"
+msgstr "Limite de vitesse"
+
+msgid "Settings…"
+msgstr "Réglages…"
+
+msgid "Quit"
+msgstr "Quitter"
+
+msgid "Paste the new link"
+msgstr "Collez le nouveau lien"
+
+msgid "Continue"
+msgstr "Continuer"
+
+msgid "Cancel"
+msgstr "Annuler"
+
+msgid "Delete the unfinished file?"
+msgstr "Supprimer le fichier incomplet ?"
+
+msgid "Start again from zero?"
+msgstr "Recommencer à zéro ?"
+
+msgid "Delete the finished file?"
+msgstr "Supprimer le fichier terminé ?"
+
+msgid "Start again"
+msgstr "Recommencer"
+
+msgid "Delete"
+msgstr "Supprimer"
+
+msgid "Close"
+msgstr "Fermer"
+
+msgid "Nothing in this category"
+msgstr "Rien dans cette catégorie"
+
+msgid "No downloads yet"
+msgstr "Aucun téléchargement"
+
+msgid "Change…"
+msgstr "Changer…"
+
+msgid "Minimize"
+msgstr "Réduire"
+
+msgid "Restore"
+msgstr "Restaurer"
+
+msgid "Maximize"
+msgstr "Agrandir"
+
+msgid "Less"
+msgstr "Moins"
+
+msgid "More"
+msgstr "Plus"
+
+msgid "Add download"
+msgstr "Ajouter un téléchargement"
+
+msgid "Link"
+msgstr "Lien"
+
+msgid "Paste a link"
+msgstr "Collez un lien"
+
+msgid "File"
+msgstr "Fichier"
+
+msgid "Folder"
+msgstr "Dossier"
+
+msgid "Don't ask next time"
+msgstr "Ne plus demander"
+
+msgid "Queue"
+msgstr "File d'attente"
+
+msgid "Download"
+msgstr "Télécharger"
+
+msgid "Settings"
+msgstr "Réglages"
+
+msgid "General"
+msgstr "Général"
+
+msgid "Connections"
+msgstr "Connexions"
+
+msgid "Categories"
+msgstr "Catégories"
+
+msgid "Sites"
+msgstr "Sites"
+
+msgid "About"
+msgstr "À propos"
+
+msgid "Save new downloads in"
+msgstr "Enregistrer les nouveaux fichiers dans"
+
+msgid "Language"
+msgstr "Langue"
+
+msgid "Theme"
+msgstr "Thème"
+
+msgid "System"
+msgstr "Système"
+
+msgid "Light"
+msgstr "Clair"
+
+msgid "Dark"
+msgstr "Sombre"
+
+msgid "Start downloads without asking"
+msgstr "Télécharger sans demander"
+
+msgid "Start Oxihaul at login"
+msgstr "Lancer Oxihaul à l'ouverture de session"
+
+msgid "Start at login"
+msgstr "Lancer à l'ouverture de session"
+
+msgid "Downloads at once"
+msgstr "Téléchargements à la fois"
+
+msgid "The rest of the queue waits. What you start yourself doesn't."
+msgstr "Le reste de la file attend, sauf ce que vous démarrez vous-même."
+
+msgid "Connections for each file"
+msgstr "Connexions par fichier"
+
+msgid "More can be faster, but some sites refuse it. Counts for downloads that start from now on."
+msgstr "Plus de connexions peut aller plus vite, mais certains sites les refusent. Vaut pour les prochains démarrages."
+
+msgid "New"
+msgstr "Ajouter"
+
+msgid "Name"
+msgstr "Nom"
+
+msgid "File types, such as mp4 mkv"
+msgstr "Types de fichier, comme mp4 mkv"
+
+msgid "The usual folder"
+msgstr "Le dossier habituel"
+
+msgid "Use the usual folder"
+msgstr "Utiliser le dossier habituel"
+
+msgid "Save"
+msgstr "Enregistrer"
+
+msgid "Leave to Firefox"
+msgstr "Laisser à Firefox"
+
+msgid "File types, such as pdf txt"
+msgstr "Types de fichier, comme pdf txt"
+
+msgid "Site, such as example.com"
+msgstr "Site, comme example.com"
+
+msgid "Usual"
+msgstr "Normal"
+
+msgid "Oxihaul {}"
+msgstr "Oxihaul {}"
+
+msgid "Checking for updates…"
+msgstr "Recherche de mises à jour…"
+
+msgid "You have the newest version."
+msgstr "Vous avez la dernière version."
+
+msgid "No release is published yet."
+msgstr "Aucune version n'est encore publiée."
+
+msgid "Oxihaul {} is available."
+msgstr "Oxihaul {} est disponible."
+
+msgid "Downloading Oxihaul {}: {}%"
+msgstr "Téléchargement d'Oxihaul {} : {} %"
+
+msgid "Installing. Oxihaul starts again by itself, and goes on with your downloads."
+msgstr "Installation. Oxihaul redémarre tout seul et continue vos téléchargements."
+
+msgid "The update didn't work."
+msgstr "La mise à jour n'a pas marché."
+
+msgid "Update now"
+msgstr "Mettre à jour"
+
+msgid "What's new"
+msgstr "Nouveautés"
+
+msgid "Check for updates"
+msgstr "Rechercher"
+
+msgid "Licences"
+msgstr "Licences"
+
+msgid "Done"
+msgstr "Fermer"
+
+msgid "Oxihaul: {} downloading"
+msgstr "Oxihaul : {} en cours"
+
+msgid "Open Oxihaul"
+msgstr "Ouvrir Oxihaul"
+
+# The first categories. They keep these names in the database.
+msgid "Video"
+msgstr "Vidéo"
+
+msgid "Audio"
+msgstr "Audio"
+
+msgid "Images"
+msgstr "Images"
+
+msgid "Documents"
+msgstr "Documents"
+
+msgid "Archives"
+msgstr "Archives"
+
+msgid "Programs"
+msgstr "Programmes"
+
+# Notifications
+msgid "Download started"
+msgstr "Téléchargement commencé"
+
+msgid "Download finished"
+msgstr "Téléchargement terminé"
+
+msgid "Download stopped"
+msgstr "Téléchargement arrêté"
+
+# Messages from the engine and the app. A {} stands for what varies.
+msgid "Something went wrong."
+msgstr "Quelque chose n'a pas marché."
+
+msgid "It isn't there any more."
+msgstr "Il n'est plus là."
+
+msgid "The file has no name yet."
+msgstr "Le fichier n'a pas encore de nom."
+
+msgid "The window can't be opened: {}."
+msgstr "La fenêtre ne peut pas s'ouvrir : {}."
+
+msgid "The settings can't be opened: {}."
+msgstr "Les réglages ne peuvent pas s'ouvrir : {}."
+
+msgid "Starting at login can't be changed: {}."
+msgstr "Le lancement à l'ouverture de session ne peut pas être changé : {}."
+
+msgid "The database failed: {}."
+msgstr "La base de données a échoué : {}."
+
+msgid "The database has stopped."
+msgstr "La base de données s'est arrêtée."
+
+msgid "The folder name can't be stored as text."
+msgstr "Le nom du dossier ne peut pas être enregistré."
+
+msgid "Another category already has this name."
+msgstr "Une autre catégorie porte déjà ce nom."
+
+msgid "A category needs a name."
+msgstr "Une catégorie a besoin d'un nom."
+
+msgid "This isn't the name of a site."
+msgstr "Ce n'est pas le nom d'un site."
+
+msgid "There's no download {}."
+msgstr "Il n'y a pas de téléchargement {}."
+
+msgid "Download {} is already running."
+msgstr "Le téléchargement {} est déjà en cours."
+
+msgid "Download {} is already finished."
+msgstr "Le téléchargement {} est déjà terminé."
+
+msgid "Download {} didn't stop in time."
+msgstr "Le téléchargement {} ne s'est pas arrêté à temps."
+
+msgid "Link expired or refused. {}"
+msgstr "Lien expiré ou refusé. {}"
+
+msgid "The file can't be written: {}"
+msgstr "Le fichier ne peut pas être écrit : {}"
+
+msgid "The disk is full."
+msgstr "Le disque est plein."
+
+msgid "The saved progress is damaged. Start over to download the file again."
+msgstr "La progression enregistrée est abîmée. Recommencez pour retélécharger le fichier."
+
+msgid "The unfinished file is gone. Start over to download it again."
+msgstr "Le fichier incomplet a disparu. Recommencez pour le retélécharger."
+
+msgid "The unfinished file is damaged. Start over to download it again."
+msgstr "Le fichier incomplet est abîmé. Recommencez pour le retélécharger."
+
+msgid "This server can't continue a partial download. Start over to download the whole file."
+msgstr "Ce serveur ne sait pas continuer un téléchargement. Recommencez pour tout télécharger."
+
+msgid "The server gives no way to check that the file is still the same. Only its size was compared."
+msgstr "Le serveur ne permet pas de vérifier que le fichier est toujours le même. Seule sa taille a été comparée."
+
+msgid "The server sent the wrong part of the file."
+msgstr "Le serveur a envoyé la mauvaise partie du fichier."
+
+msgid "The server refused to send the file from its beginning."
+msgstr "Le serveur a refusé d'envoyer le fichier depuis le début."
+
+msgid "An internal error stopped the download."
+msgstr "Une erreur interne a arrêté le téléchargement."
+
+msgid "{} Start over to download it again."
+msgstr "{} Recommencez pour le retélécharger."
+
+msgid "The file doesn't match its checksum. Start over to download it again."
+msgstr "Le fichier ne correspond pas à sa somme de contrôle. Recommencez pour le retélécharger."
+
+msgid "The finished file can't be renamed: {}"
+msgstr "Le fichier terminé ne peut pas être renommé : {}"
+
+msgid "The file on the server has a different size: {} bytes instead of {}."
+msgstr "Le fichier sur le serveur a une autre taille : {} octets au lieu de {}."
+
+msgid "The file on the server has changed."
+msgstr "Le fichier sur le serveur a changé."
+
+msgid "The file on the server is shorter now."
+msgstr "Le fichier sur le serveur est maintenant plus court."
+
+msgid "The server stopped sending data."
+msgstr "Le serveur a cessé d'envoyer des données."
+
+msgid "The connection closed too early."
+msgstr "La connexion s'est fermée trop tôt."
+
+msgid "The server can't continue this file any more."
+msgstr "Le serveur ne sait plus continuer ce fichier."
+
+msgid "The server didn't answer in time."
+msgstr "Le serveur n'a pas répondu à temps."
+
+msgid "The server answered {}."
+msgstr "Le serveur a répondu {}."
+
+msgid "The server sent part of a file without saying which part."
+msgstr "Le serveur a envoyé une partie du fichier sans dire laquelle."
+
+# Updates
+msgid "The server's answer makes no sense."
+msgstr "La réponse du serveur n'a pas de sens."
+
+msgid "The server can't be reached: {}"
+msgstr "Le serveur est injoignable : {}"
+
+msgid "The new version arrived damaged, so it wasn't used."
+msgstr "La nouvelle version est arrivée abîmée et n'a pas été utilisée."
+
+msgid "The installer didn't start."
+msgstr "L'installation n'a pas démarré."
+
+msgid "This copy can't replace itself."
+msgstr "Cette copie ne peut pas se remplacer elle-même."

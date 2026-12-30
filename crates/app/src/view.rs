@@ -6,6 +6,7 @@ use jiff::{Timestamp, ZonedDateTime};
 use oxihaul_engine::{Download, Problem, Progress, State};
 
 use crate::ui::{Action, Row, Tone};
+use crate::words::{fill, sentence, tr};
 
 /// What is known about a download, from the database and, if it runs here, from
 /// its latest progress.
@@ -33,10 +34,8 @@ pub fn row(
         .and_then(|progress| progress.size)
         .or(download.size);
     let name = progress
-        .and_then(|progress| progress.file_name.as_deref())
-        .or(download.file_name.as_deref())
-        .or(download.wanted_name.as_deref())
-        .unwrap_or("New download");
+        .and_then(|progress| progress.file_name.clone())
+        .unwrap_or_else(|| download.likely_name());
     let fraction = match size {
         _ if state == State::Done => 1.0,
         Some(size) if size > 0 => received.min(size) as f64 / size as f64,
@@ -49,22 +48,23 @@ pub fn row(
     };
 
     let status = match state {
-        State::Queued => "Waiting".into(),
-        State::Connecting => "Connecting".into(),
+        State::Queued if download.waiting => tr("Waiting"),
+        State::Queued => tr("Not started"),
+        State::Connecting => tr("Connecting"),
         State::Downloading => format!("{percent}  {}/s", bytes(speed)),
-        State::Finishing => "Finishing".into(),
+        State::Finishing => tr("Finishing"),
         State::Done => bytes(size.unwrap_or(received)),
-        State::Paused if problem.is_some() => format!("{percent}  Stopped"),
-        State::Paused => format!("{percent}  Paused"),
-        State::WaitingToRetry => format!("{percent}  Retrying"),
-        State::LinkExpired => "Link expired".into(),
-        State::Failed => "Failed".into(),
+        State::Paused if problem.is_some() => format!("{percent}  {}", tr("Stopped")),
+        State::Paused => format!("{percent}  {}", tr("Paused")),
+        State::WaitingToRetry => format!("{percent}  {}", tr("Retrying")),
+        State::LinkExpired => tr("Link expired"),
+        State::Failed => tr("Failed"),
     };
     let mut detail = Vec::new();
     if state != State::Done {
         match size {
-            Some(size) => detail.push(format!("{} of {}", bytes(received), bytes(size))),
-            None if received > 0 => detail.push("Size not known".into()),
+            Some(size) => detail.push(fill("{} of {}", &[&bytes(received), &bytes(size)])),
+            None if received > 0 => detail.push(tr("Size not known")),
             None => {}
         }
         if let Some(size) = size
@@ -72,7 +72,7 @@ pub fn row(
             && speed > 0
         {
             let left = size.saturating_sub(received) / speed;
-            detail.push(format!("{} left", duration(left)));
+            detail.push(fill("{} left", &[&duration(left)]));
         }
     }
     let mut detail = detail.join(", ");
@@ -80,17 +80,20 @@ pub fn row(
         if !detail.is_empty() {
             detail.push('\n');
         }
-        detail.push_str(text);
+        detail.push_str(&sentence(text));
     }
 
     let (what, time) = match download.finished_at {
-        Some(time) if state == State::Done => ("Finished", time),
-        _ => ("Added", download.created_at),
+        Some(time) if state == State::Done => ("Finished {}, {}", time),
+        _ => ("Added {}, {}", download.created_at),
     };
     let time =
         Timestamp::from_second(time).map(|time| time.to_zoned_datetime(now.time_zone().clone()));
     let dated = match &time {
-        Ok(time) => format!("{what} {}", time.strftime("%-d %b %Y, %H:%M")),
+        Ok(time) => {
+            let day = format!("{} {}", day(time), time.year());
+            fill(what, &[&day, &time.strftime("%H:%M").to_string()])
+        }
         Err(_) => String::new(),
     };
     let date = match time {
@@ -135,6 +138,11 @@ pub fn row(
         },
         action,
         unfinished: state != State::Done,
+        waiting: state == State::Queued && download.waiting,
+        category: download
+            .category
+            .and_then(|id| i32::try_from(id).ok())
+            .unwrap_or(0),
     }
 }
 
@@ -185,7 +193,7 @@ pub fn short_path(path: &Path, limit: usize) -> String {
 pub fn bytes(value: u64) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
     if value < 1024 {
-        return format!("{value} B");
+        return format!("{value} {}", tr("B"));
     }
     let mut size = value as f64 / 1024.0;
     let mut unit = 0;
@@ -196,19 +204,39 @@ pub fn bytes(value: u64) -> String {
     }
     // Three digits at most, so the column stays narrow.
     let decimals = usize::from(size < 99.95);
-    format!("{size:.decimals$} {}", UNITS[unit])
+    let number = format!("{size:.decimals$}");
+    // The mark before the decimals differs between languages.
+    format!("{} {}", number.replace('.', &tr(".")), tr(UNITS[unit]))
 }
 
 /// As short as it can be without becoming unclear.
 fn short_date(time: &ZonedDateTime, now: &ZonedDateTime) -> String {
-    let format = if time.date() == now.date() {
-        "%H:%M"
+    if time.date() == now.date() {
+        time.strftime("%H:%M").to_string()
     } else if time.year() == now.year() {
-        "%-d %b"
+        day(time)
     } else {
-        "%-d %b %Y"
+        format!("{} {}", day(time), time.year())
+    }
+}
+
+/// The day and the month.
+fn day(time: &ZonedDateTime) -> String {
+    let month = match time.month() {
+        1 => tr("Jan"),
+        2 => tr("Feb"),
+        3 => tr("Mar"),
+        4 => tr("Apr"),
+        5 => tr("May"),
+        6 => tr("Jun"),
+        7 => tr("Jul"),
+        8 => tr("Aug"),
+        9 => tr("Sep"),
+        10 => tr("Oct"),
+        11 => tr("Nov"),
+        _ => tr("Dec"),
     };
-    time.strftime(format).to_string()
+    format!("{} {month}", time.day())
 }
 
 fn duration(seconds: u64) -> String {
@@ -216,7 +244,7 @@ fn duration(seconds: u64) -> String {
         0..60 => format!("{} s", seconds.max(1)),
         60..3600 => format!("{} min", seconds.div_ceil(60)),
         3600..86400 => format!("{} h {} min", seconds / 3600, seconds % 3600 / 60),
-        _ => "more than a day".into(),
+        _ => tr("more than a day"),
     }
 }
 

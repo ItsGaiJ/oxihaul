@@ -33,6 +33,8 @@ pub enum Request {
     ResumeAll,
     /// Pause everything and end the app.
     Quit,
+    /// End the app, and go on with its downloads when it starts again.
+    Suspend,
     /// Which version of these messages the app understands.
     Hello,
     /// Take over a download from the browser.
@@ -59,6 +61,9 @@ pub struct BrowserDownload {
     pub user_agent: Option<String>,
     /// The name the page wants, if the server doesn't give one.
     pub file_name: Option<String>,
+    /// What the server said about the file, as in the header. It often has the
+    /// name.
+    pub disposition: Option<String>,
     /// How many bytes the server promised the browser.
     pub size: Option<u64>,
 }

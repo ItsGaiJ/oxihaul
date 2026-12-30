@@ -7,7 +7,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use oxihaul_engine::{Config, Download, Engine, NewDownload, State};
+use oxihaul_engine::{Config, Download, Engine, NewDownload, Settings, State};
 use oxihaul_protocol::{Answer, Request, read, write};
 use oxihaul_test_server::{Behaviour, TestServer};
 use tempfile::TempDir;
@@ -231,4 +231,79 @@ async fn quitting_pauses_and_a_crash_continues_by_itself() {
     let done = wait_for(&engine, State::Done).await;
     let data = std::fs::read(done.path().unwrap()).unwrap();
     assert!(data == file.read(0, 20_000_000), "the file is damaged");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_that_is_replaced_goes_on_where_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start().await;
+    let engine = engine(&dir);
+    let settings = Settings {
+        at_once: 1,
+        ..Settings::default()
+    };
+    engine.save_settings(settings).await.unwrap();
+    for path in ["/a", "/b"] {
+        let file = Behaviour {
+            speed: Some(100_000),
+            ..Behaviour::new(3_000_000)
+        };
+        let new = NewDownload::new(server.add(path, file), dir.path().join("files"));
+        engine.add(new).await.unwrap();
+    }
+    let states = async || {
+        let list = engine.list().await.unwrap();
+        let state = |one: &Download| (one.state, one.waiting);
+        [state(&list[0]), state(&list[1])]
+    };
+
+    let mut app = App::start(dir, &["--tray"]);
+    app.ask(Request::ResumeAll);
+    let give_up = Instant::now() + PATIENCE;
+    while states().await != [(State::Downloading, false), (State::Queued, true)] {
+        assert!(Instant::now() < give_up, "{:?}", states().await);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // As the installer does it.
+    let suspend = command(&app.dir, &["--suspend"]).status().unwrap();
+    assert!(suspend.success());
+    app.wait_for_end();
+    assert_eq!(states().await, [(State::Queued, true); 2]);
+
+    app.start_again(&["--tray"]);
+    // Both, one after the other.
+    for path in ["/a", "/b"] {
+        server.change(path, |file| file.speed = None);
+    }
+    while states().await != [(State::Done, false); 2] {
+        assert!(Instant::now() < give_up, "{:?}", states().await);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_place_of_the_window_is_remembered() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine(&dir);
+    let place = async || engine.settings().await.unwrap().window;
+    assert_eq!(place().await, None);
+    let mut app = App::start(dir, &[]);
+    app.ask(Request::Quit);
+    app.wait_for_end();
+    let first = place().await.expect("quitting saves it");
+
+    let mut moved = engine.settings().await.unwrap();
+    let wider = oxihaul_engine::Place {
+        width: first.width + 40,
+        ..first
+    };
+    moved.window = Some(wider);
+    // This one has no limit yet, so the app must keep it too.
+    moved.speed_limit = Some(1 << 20);
+    engine.save_settings(moved.clone()).await.unwrap();
+    app.start_again(&[]);
+    app.ask(Request::Close);
+    app.ask(Request::Quit);
+    app.wait_for_end();
+    assert_eq!(engine.settings().await.unwrap(), moved);
 }

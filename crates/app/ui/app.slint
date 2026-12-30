@@ -1,18 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { Appearance, Theme, Tone } from "theme.slint";
-import { Action, LimitChoice, Row } from "types.slint";
-import { Button, FolderLine, Icon, IconButton, Icons, Scroller, WindowButtons } from "controls.slint";
+import { Action, Choice, Entry, Row, Update } from "types.slint";
+import { Button, Field, FolderLine, Icon, IconButton, Icons, Names, Scroller, WindowButtons } from "controls.slint";
+import { MenuList, MenuWindow } from "menu.slint";
 import { AddWindow, SettingsWindow } from "dialogs.slint";
 import { Tray } from "tray.slint";
 // Inter, under the SIL Open Font License (fonts/OFL.txt).
 import "../fonts/Inter-Medium.ttf";
 import "../fonts/Inter-SemiBold.ttf";
 
-export { Appearance, AddWindow, SettingsWindow, Tray, Action, LimitChoice, Row, Tone }
+export { Appearance, AddWindow, SettingsWindow, MenuWindow, Tray, Action, Choice, Entry, Row, Tone, Update }
 
 // The question under the buttons.
-export enum Bar { none, remove, restart, delete-file }
+export enum Bar { none, remove, restart, delete-file, link }
 
 component DownloadRow inherits Rectangle {
     in property <Row> entry;
@@ -146,11 +147,20 @@ export component MainWindow inherits Window {
     // The chosen download, kept up to date by the Rust side.
     in property <Row> current;
     in property <bool> loaded;
+    // Whether only one category shows.
+    in property <bool> filtered;
     in property <string> total-speed;
     // An error, on its own line so it never replaces a question.
     in-out property <string> notice;
-    in property <[LimitChoice]> limits;
+    // Everything, each category, and what has none.
+    in property <[Choice]> filters;
     in-out property <Bar> bar;
+    // For the download whose link expired.
+    in-out property <string> new-link;
+    // The menu that is open, where it can't have a window of its own.
+    in property <[Entry]> entries;
+    in property <length> entries-height;
+    in property <bool> inner-menu;
 
     callback choose(int);
     callback add-link;
@@ -162,13 +172,16 @@ export component MainWindow inherits Window {
     callback delete-file(int);
     callback open-file(int);
     callback open-folder(int);
-    callback copy-link(int);
-    callback pause-all;
-    callback resume-all;
-    callback set-limit(int);
-    callback quit;
+    callback replace-link(int, string);
+    callback set-filter(int);
+    // With the button's right side, top and height.
+    callback open-menu(length, length, length);
+    callback open-row-menu(length, length);
+    callback menu-selected(int);
 
     property <bool> has-current: root.current.id != 0;
+    // The categories only take room when there is enough.
+    property <bool> wide: root.width >= 440px;
 
     title: "Oxihaul";
     icon: @image-url("../assets/icon.png");
@@ -215,7 +228,20 @@ export component MainWindow inherits Window {
         return clipboard.text;
     }
 
-    function ask-remove() {
+    public function ask-link() {
+        // The new link is mostly on the clipboard already.
+        root.new-link = root.pasted();
+        root.bar = Bar.link;
+    }
+
+    function replace-link-now() {
+        if root.new-link != "" {
+            root.replace-link(root.current.id, root.new-link);
+            root.close-bar();
+        }
+    }
+
+    public function ask-remove() {
         if !root.has-current {
             return;
         }
@@ -232,66 +258,45 @@ export component MainWindow inherits Window {
         height: 0px;
     }
 
-    // At the window's corner, so places in the window need no conversion.
-    row-menu := ContextMenuArea {
-        x: 0;
-        y: 0;
-        width: 0px;
-        height: 0px;
-        enabled: false;
-        Menu {
-            if root.current.action == Action.pause: MenuItem {
-                title: "Pause";
-                activated => {
-                    root.pause(root.current.id);
-                }
-            }
-            if root.current.action == Action.resume: MenuItem {
-                title: "Resume";
-                activated => {
-                    root.resume(root.current.id);
-                }
-            }
-            if !root.current.unfinished: MenuItem {
-                title: "Open file";
-                activated => {
-                    root.open-file(root.current.id);
-                }
-            }
+    property <length> menu-x;
+    property <length> menu-y;
 
-            MenuItem {
-                title: "Open folder";
-                activated => {
-                    root.open-folder(root.current.id);
-                }
-            }
+    // Shows the menu inside this window.
+    public function show-menu(x: length, y: length) {
+        root.menu-x = x;
+        root.menu-y = y;
+        menu.show();
+    }
 
-            MenuItem {
-                title: "Copy link";
-                activated => {
-                    root.copy-link(root.current.id);
-                }
-            }
+    public function close-menu() {
+        menu.close();
+    }
 
-            MenuSeparator { }
+    menu := PopupWindow {
+        x: Math.clamp(root.menu-x, 4px, Math.max(4px, root.width - self.width - 4px));
+        y: Math.clamp(root.menu-y, 4px, Math.max(4px, root.height - self.height - 4px));
+        width: Theme.menu-width;
+        height: Math.min(root.entries-height + 8px, root.height - 8px);
+        close-policy: close-on-click-outside;
 
-            if root.current.unfinished: MenuItem {
-                title: "Start again…";
-                activated => {
-                    root.bar = Bar.restart;
-                }
-            }
+        Rectangle {
+            border-radius: Theme.radius + 2px;
+            border-width: 1px;
+            border-color: Theme.border;
+            background: Theme.popup;
 
-            MenuItem {
-                title: root.current.unfinished ? "Remove…" : "Remove from list";
-                activated => {
-                    root.ask-remove();
+            MenuList {
+                entries: root.entries;
+                entries-height: root.entries-height;
+                inner: root.inner-menu;
+                init => {
+                    self.focus();
                 }
-            }
-            if !root.current.unfinished: MenuItem {
-                title: "Delete file…";
-                activated => {
-                    root.bar = Bar.delete-file;
+                selected(index) => {
+                    root.menu-selected(index);
+                }
+                closed => {
+                    menu.close();
                 }
             }
         }
@@ -347,7 +352,7 @@ export component MainWindow inherits Window {
 
                         IconButton {
                             icon: Icons.plus;
-                            label: "Add link";
+                            label: @tr("Add link");
                             clicked => {
                                 root.add-link();
                             }
@@ -355,7 +360,7 @@ export component MainWindow inherits Window {
 
                         IconButton {
                             icon: root.current.action == Action.pause ? Icons.pause : Icons.play;
-                            label: root.current.action == Action.pause ? "Pause" : "Resume";
+                            label: root.current.action == Action.pause ? @tr("Pause") : @tr("Resume");
                             enabled: root.current.action != Action.none;
                             clicked => {
                                 root.toggle();
@@ -364,7 +369,7 @@ export component MainWindow inherits Window {
 
                         IconButton {
                             icon: Icons.remove;
-                            label: "Remove";
+                            label: @tr("Remove");
                             enabled: root.has-current;
                             clicked => {
                                 root.ask-remove();
@@ -383,57 +388,9 @@ export component MainWindow inherits Window {
 
                         more := IconButton {
                             icon: Icons.more;
-                            label: "Menu";
+                            label: @tr("Menu");
                             clicked => {
-                                menu.show({ x: 0px, y: self.height });
-                            }
-
-                            menu := ContextMenuArea {
-                                enabled: false;
-                                Menu {
-                                    MenuItem {
-                                        title: "Pause all";
-                                        activated => {
-                                            root.pause-all();
-                                        }
-                                    }
-
-                                    MenuItem {
-                                        title: "Resume all";
-                                        activated => {
-                                            root.resume-all();
-                                        }
-                                    }
-
-                                    Menu {
-                                        title: "Speed limit";
-                                        for choice[index] in root.limits: MenuItem {
-                                            title: choice.title;
-                                            checkable: true;
-                                            checked: choice.chosen;
-                                            activated => {
-                                                root.set-limit(index);
-                                            }
-                                        }
-                                    }
-
-                                    MenuSeparator { }
-
-                                    MenuItem {
-                                        title: "Settings…";
-                                        activated => {
-                                            root.open-settings();
-                                        }
-                                    }
-
-                                    // Always here, for desktops without a tray.
-                                    MenuItem {
-                                        title: "Quit";
-                                        activated => {
-                                            root.quit();
-                                        }
-                                    }
-                                }
+                                root.open-menu(self.absolute-position.x + self.width, self.absolute-position.y, self.height);
                             }
                         }
                     }
@@ -458,18 +415,52 @@ export component MainWindow inherits Window {
                 padding-top: 0px;
                 spacing: Theme.gap;
 
-                if root.bar != Bar.none: HorizontalLayout {
+                if root.bar == Bar.link: HorizontalLayout {
+                    spacing: Theme.gap;
+                    link-field := Field {
+                        horizontal-stretch: 1;
+                        text <=> root.new-link;
+                        placeholder: @tr("Paste the new link");
+                        init => {
+                            self.take-focus();
+                        }
+                        accepted => {
+                            root.replace-link-now();
+                        }
+                        cancelled => {
+                            root.close-bar();
+                        }
+                    }
+
+                    Button {
+                        text: @tr("Continue");
+                        primary: true;
+                        enabled: root.new-link != "";
+                        clicked => {
+                            root.replace-link-now();
+                        }
+                    }
+
+                    Button {
+                        text: @tr("Cancel");
+                        clicked => {
+                            root.close-bar();
+                        }
+                    }
+                }
+
+                if root.bar != Bar.none && root.bar != Bar.link: HorizontalLayout {
                     spacing: Theme.gap;
                     Text {
                         horizontal-stretch: 1;
-                        text: root.bar == Bar.remove ? "Delete the unfinished file?" : root.bar == Bar.restart ? "Start again from zero?" : "Delete the finished file?";
+                        text: root.bar == Bar.remove ? @tr("Delete the unfinished file?") : root.bar == Bar.restart ? @tr("Start again from zero?") : @tr("Delete the finished file?");
                         color: Theme.text;
                         vertical-alignment: center;
                         overflow: elide;
                     }
 
                     Button {
-                        text: root.bar == Bar.restart ? "Start again" : "Delete";
+                        text: root.bar == Bar.restart ? @tr("Start again") : @tr("Delete");
                         primary: true;
                         clicked => {
                             if root.bar == Bar.remove {
@@ -484,7 +475,7 @@ export component MainWindow inherits Window {
                     }
 
                     Button {
-                        text: "Cancel";
+                        text: @tr("Cancel");
                         clicked => {
                             root.close-bar();
                         }
@@ -505,7 +496,7 @@ export component MainWindow inherits Window {
                         alignment: center;
                         IconButton {
                             icon: Icons.close;
-                            label: "Close";
+                            label: @tr("Close");
                             clicked => {
                                 root.notice = "";
                             }
@@ -513,50 +504,69 @@ export component MainWindow inherits Window {
                     }
                 }
 
+                // Placed by hand: in a layout, what shows would change the size
+                // that decides what shows.
                 Rectangle {
                     vertical-stretch: 1;
-                    border-radius: Theme.radius;
-                    border-width: 1px;
-                    border-color: Theme.border;
-                    background: Theme.card;
-                    clip: true;
-
-                    if root.loaded && root.rows.length == 0: Text {
-                        text: "No downloads yet";
-                        color: Theme.muted;
+                    if root.wide: Names {
+                        x: 0;
+                        y: 0;
+                        width: 110px;
+                        height: parent.height;
+                        names: root.filters;
+                        selected(index) => {
+                            root.set-filter(index);
+                        }
                     }
 
-                    Scroller {
-                        x: 2px;
-                        y: 2px;
-                        width: parent.width - 4px;
-                        height: parent.height - 4px;
-                        content-height: list.preferred-height;
-                        list := VerticalLayout {
-                            width: parent.width;
-                            alignment: start;
-                            spacing: 1px;
-                            for entry in root.rows: DownloadRow {
-                                entry: entry;
-                                chosen: entry.id == root.current.id;
-                                clicked => {
-                                    root.choose(entry.id);
-                                    root.close-bar();
-                                }
-                                double-clicked => {
-                                    if entry.unfinished {
-                                        root.toggle();
-                                    } else {
-                                        root.open-file(entry.id);
+                    Rectangle {
+                        x: root.wide ? 110px + Theme.gap : 0;
+                        y: 0;
+                        width: parent.width - self.x;
+                        height: parent.height;
+                        border-radius: Theme.radius;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        background: Theme.card;
+                        clip: true;
+
+                        if root.loaded && root.rows.length == 0: Text {
+                            text: root.filtered ? @tr("Nothing in this category") : @tr("No downloads yet");
+                            color: Theme.muted;
+                        }
+
+                        Scroller {
+                            x: 2px;
+                            y: 2px;
+                            width: parent.width - 4px;
+                            height: parent.height - 4px;
+                            content-height: list.preferred-height;
+                            list := VerticalLayout {
+                                width: parent.width;
+                                alignment: start;
+                                spacing: 1px;
+                                for entry in root.rows: DownloadRow {
+                                    entry: entry;
+                                    chosen: entry.id == root.current.id;
+                                    clicked => {
+                                        root.choose(entry.id);
+                                        root.close-bar();
                                     }
-                                }
-                                folder-clicked => {
-                                    root.open-folder(entry.id);
-                                }
-                                menu-asked(x, y) => {
-                                    root.choose(entry.id);
-                                    root.close-bar();
-                                    row-menu.show({ x: x, y: y });
+                                    double-clicked => {
+                                        if entry.unfinished {
+                                            root.toggle();
+                                        } else {
+                                            root.open-file(entry.id);
+                                        }
+                                    }
+                                    folder-clicked => {
+                                        root.open-folder(entry.id);
+                                    }
+                                    menu-asked(x, y) => {
+                                        root.choose(entry.id);
+                                        root.close-bar();
+                                        root.open-row-menu(x, y);
+                                    }
                                 }
                             }
                         }

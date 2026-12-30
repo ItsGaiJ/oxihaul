@@ -8,7 +8,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use oxihaul_engine::{Config, Engine, Settings, State};
+use oxihaul_engine::{Config, Engine, Settings, SiteRule, State};
 use oxihaul_platform::{PretendBrowser, Stream};
 use oxihaul_protocol::{Answer, BrowserDownload, Request, VERSION, read, write};
 use oxihaul_test_server::{Behaviour, TestServer};
@@ -131,6 +131,7 @@ fn download(url: String, size: Option<u64>) -> Request {
         cookies: Some("a=1; b=é".into()),
         user_agent: Some("Firefox/162.0".into()),
         file_name: None,
+        disposition: None,
         size,
     })
 }
@@ -189,6 +190,43 @@ async fn takes_what_works_and_leaves_the_rest() {
         assert_eq!(request.headers["referer"], "http://a.test/page");
         assert_eq!(request.headers["user-agent"], "Firefox/162.0");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_settings_decide_what_stays_with_the_browser() {
+    let test = Setup::new().await;
+    let settings = Settings {
+        left_types: "pdf".into(),
+        ..test.engine.settings().await.unwrap()
+    };
+    test.engine.save_settings(settings).await.unwrap();
+    test.start_app();
+    let refused = |answer: Answer| matches!(answer, Answer::Failed { .. });
+
+    let link = test.server.add("/a", Behaviour::new(1000));
+    let mut named = download(link, Some(1000));
+    if let Request::AddDownload(download) = &mut named {
+        download.disposition = Some("attachment; filename=\"b.pdf\"".into());
+    }
+    assert!(refused(test.ask(&named)), "its type");
+
+    let mut rule = SiteRule {
+        site: "127.0.0.1".into(),
+        connections: None,
+        never_catch: true,
+    };
+    // A running app sees changes at once.
+    test.engine.save_site_rule(rule.clone()).await.unwrap();
+    let request = download(test.server.url("/a"), Some(1000));
+    assert!(refused(test.ask(&request)), "its site");
+    // Some links work only once, so the server must not have heard of these.
+    assert_eq!(test.server.stats("/a").requests.len(), 0);
+    assert!(test.is_empty().await);
+
+    rule.never_catch = false;
+    test.engine.save_site_rule(rule).await.unwrap();
+    assert_eq!(test.ask(&request), Answer::Done);
+    test.wait_until_done().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

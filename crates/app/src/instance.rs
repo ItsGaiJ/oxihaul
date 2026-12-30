@@ -64,14 +64,15 @@ fn listen(data_dir: &Path) -> io::Result<Listener> {
     }
 }
 
-/// Ends the running app, if there is one, and waits until it's gone.
-pub fn quit(data_dir: &Path) -> Result<()> {
+/// Ends the running app, if there is one, and waits until it's gone. `request`
+/// says how.
+pub fn end(data_dir: &Path, request: &Request) -> Result<()> {
     let give_up = Instant::now() + PATIENCE;
     while try_lock(data_dir)?.is_none() {
         if Instant::now() >= give_up {
             return Err("Oxihaul didn't end in time.".into());
         }
-        let _ = ask(data_dir, Request::Quit);
+        let _ = ask(data_dir, request.clone());
         thread::sleep(Duration::from_millis(100));
     }
     Ok(())

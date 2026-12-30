@@ -5,44 +5,65 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use oxihaul_engine::{Id, Preview, Settings};
+use oxihaul_engine::{
+    Category, DEFAULT_CONNECTIONS, Id, NewDownload, Place, Preview, Settings, SiteRule, Sort,
+    tidy_types,
+};
 use oxihaul_protocol::{Answer, Request};
-use slint::winit_030::WinitWindowAccessor;
+use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use slint::{
     CloseRequestResponse, ComponentHandle, Model, ModelRc, PhysicalPosition, PhysicalSize,
     PlatformError, SharedString, Timer, TimerMode, VecModel,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::backend::Command;
+use crate::backend::{Command, Lists, When};
+use crate::menu::{self, Deed, Item, Page, Spot};
+use crate::update::{self, Version};
 use crate::view;
+use crate::words::{self, fill, sentence, tr};
 
 #[allow(unreachable_pub)]
 mod made {
     slint::include_modules!();
 }
 pub use made::{Action, Row, Tone};
-use made::{AddWindow, Appearance, Bar, LimitChoice, MainWindow, SettingsWindow, Tray};
+use made::{
+    AddWindow, Appearance, Bar, Choice, Entry, MainWindow, MenuWindow, SettingsWindow, Tray, Update,
+};
 
-/// Bytes per second, and how the menus show them.
-const LIMITS: [(&str, Option<u64>); 7] = [
-    ("None", None),
-    ("256 KB/s", Some(256 << 10)),
-    ("512 KB/s", Some(512 << 10)),
-    ("1 MB/s", Some(1 << 20)),
-    ("2 MB/s", Some(2 << 20)),
-    ("5 MB/s", Some(5 << 20)),
-    ("10 MB/s", Some(10 << 20)),
+/// Bytes per second.
+const LIMITS: [Option<u64>; 7] = [
+    None,
+    Some(256 << 10),
+    Some(512 << 10),
+    Some(1 << 20),
+    Some(2 << 20),
+    Some(5 << 20),
+    Some(10 << 20),
 ];
+
+/// The file with the licences of everything that Oxihaul is made from.
+const LICENCES: &str = "THIRD-PARTY-LICENSES.html";
 
 /// How long a link must stay the same before its server is asked.
 const TYPING: Duration = Duration::from_millis(400);
 /// How many characters of a folder fit in the small windows.
 const PATH_LENGTH: usize = 30;
+/// The same for the settings of a category.
+const SHORT_PATH_LENGTH: usize = 22;
 /// The height of the main window's title bar.
 const BAR_HEIGHT: f32 = 30.0;
+/// The lines of a menu, and what is around them.
+const MENU_WIDTH: f32 = 184.0;
+const MENU_STEP: f32 = 23.0;
+const MENU_LINE: f32 = 8.0;
+const MENU_EDGE: f32 = 8.0;
+/// A press on the menu's button closes the menu, because it takes the focus
+/// away. The click that follows this soon must not open it again.
+const SAME_CLICK: Duration = Duration::from_millis(400);
 
 thread_local! {
     static UI: RefCell<Option<Rc<Ui>>> = const { RefCell::new(None) };
@@ -55,16 +76,20 @@ pub struct Ui {
     window: RefCell<Option<Window>>,
     /// These two belong to the window and close with it.
     adding: RefCell<Option<Adding>>,
-    settings_window: RefCell<Option<SettingsWindow>>,
+    settings_window: RefCell<Option<SettingsOpen>>,
+    menu: RefCell<Option<Menu>>,
+    /// When the menu of the button closed by itself.
+    menu_left: Cell<Option<Instant>>,
     /// The question that is open now. It doesn't need the window.
     asking: RefCell<Option<Asking>>,
     /// The next ones, so a page can't cover the screen with windows.
     questions: RefCell<VecDeque<Question>>,
-    /// Where the window was when it closed, and its size.
-    place: Cell<Option<(PhysicalPosition, PhysicalSize)>>,
-    /// Index into [`LIMITS`].
-    limit: Cell<usize>,
     settings: RefCell<Settings>,
+    lists: RefCell<Lists>,
+    /// Which downloads the window shows.
+    filter: Cell<Filter>,
+    /// What is known about a newer version.
+    news: RefCell<Option<News>>,
     /// Whether the system's window for choosing a folder is open.
     picking: Cell<bool>,
     /// The link that was added last, so it isn't started twice by mistake.
@@ -72,10 +97,42 @@ pub struct Ui {
     quitting: Cell<bool>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Filter {
+    #[default]
+    All,
+    Category(Id),
+    /// Those without a category.
+    Other,
+}
+
+/// What came of looking for a newer version, or of installing it.
+#[derive(Clone, Debug)]
+pub enum News {
+    Checking,
+    Newest,
+    NoneYet,
+    Available(Version),
+    /// And how much of it is here, from 0 to 1.
+    Loading(Version, f32),
+    Installing,
+    Failed(String),
+}
+
+/// The settings, and what is being changed there.
+struct SettingsOpen {
+    main: SettingsWindow,
+    category: RefCell<Category>,
+    /// The rule that is being changed. `None` for a new one.
+    site: RefCell<Option<String>>,
+}
+
 /// The window for a new download.
 struct Adding {
     main: AddWindow,
-    folder: RefCell<PathBuf>,
+    /// What the user chose, if anything.
+    folder: RefCell<Option<PathBuf>>,
+    category: Cell<Option<Option<Id>>>,
     /// The link its server was asked about.
     asked: RefCell<String>,
     /// Waits until the user stops typing.
@@ -89,22 +146,45 @@ pub struct Question {
     pub link: String,
     pub name: String,
     pub size: Option<u64>,
+    /// Where it is now.
+    pub folder: PathBuf,
+    pub category: Option<Id>,
+}
+
+/// The menu that is open.
+struct Menu {
+    /// `None` if it shows inside the main window.
+    own: Option<MenuWindow>,
+    page: Page,
+    items: Vec<Item>,
+    /// The download it was opened for. Another one may be chosen since.
+    id: i32,
+    spot: Spot,
 }
 
 struct Asking {
     main: AddWindow,
     id: Id,
     folder: RefCell<PathBuf>,
+    category: Cell<Option<Id>>,
+    /// Whether the user chose the folder, so it no longer follows the category.
+    folder_chosen: Cell<bool>,
 }
 
 struct Window {
     main: MainWindow,
+    /// Every download, and those that show.
+    all: RefCell<Vec<Row>>,
     rows: Rc<VecModel<Row>>,
     chosen: Cell<i32>,
 }
 
 /// Creates the tray icon. Call it once, on the main thread.
-pub fn start(commands: UnboundedSender<Command>, settings: Settings) -> Result<(), PlatformError> {
+pub fn start(
+    commands: UnboundedSender<Command>,
+    settings: Settings,
+    lists: Lists,
+) -> Result<(), PlatformError> {
     let tray = match Tray::new() {
         Ok(tray) => Some(tray),
         Err(error) => {
@@ -112,17 +192,21 @@ pub fn start(commands: UnboundedSender<Command>, settings: Settings) -> Result<(
             None
         }
     };
+    apply_language();
     let ui = Rc::new(Ui {
         commands,
         tray,
         window: RefCell::default(),
         adding: RefCell::default(),
         settings_window: RefCell::default(),
+        menu: RefCell::default(),
+        menu_left: Cell::default(),
         asking: RefCell::default(),
         questions: RefCell::default(),
-        place: Cell::default(),
-        limit: Cell::new(0),
         settings: RefCell::new(settings),
+        lists: RefCell::new(lists),
+        filter: Cell::default(),
+        news: RefCell::default(),
         picking: Cell::new(false),
         last_link: RefCell::default(),
         quitting: Cell::new(false),
@@ -170,7 +254,7 @@ impl Ui {
             Request::Show => {
                 if let Err(error) = self.open() {
                     return Answer::Failed {
-                        message: format!("The window can't be opened: {error}"),
+                        message: format!("The window can't be opened: {error}."),
                     };
                 }
             }
@@ -178,7 +262,11 @@ impl Ui {
             Request::PauseAll => self.send(Command::PauseAll),
             Request::ResumeAll => self.send(Command::ResumeAll),
             Request::Quit => {
-                self.quit();
+                self.end(Command::Quit);
+                return Answer::Quitting;
+            }
+            Request::Suspend => {
+                self.end(Command::Suspend);
                 return Answer::Quitting;
             }
             // Answered without the interface.
@@ -199,8 +287,10 @@ impl Ui {
         if self.window.borrow().is_none() {
             let window = self.create()?;
             window.main.show()?;
+            check_place(&window.main);
             self.window.replace(Some(window));
             self.show_limits();
+            self.show_filters();
             self.send(Command::Opened);
         }
         if let Some(window) = &*self.window.borrow() {
@@ -211,12 +301,16 @@ impl Ui {
 
     fn create(self: &Rc<Self>) -> Result<Window, PlatformError> {
         let main = MainWindow::new()?;
+        // Without a tray icon, this is the first one.
+        apply_language();
         main.set_appearance(self.appearance());
         let rows = Rc::new(VecModel::default());
         main.set_rows(ModelRc::from(rows.clone()));
-        if let Some((position, size)) = self.place.get() {
-            main.window().set_position(position);
-            main.window().set_size(size);
+        if let Some(place) = self.settings.borrow().window {
+            main.window()
+                .set_position(PhysicalPosition::new(place.x, place.y));
+            main.window()
+                .set_size(PhysicalSize::new(place.width, place.height));
         }
         main.window().on_close_requested(self.action(|ui| {
             ui.close();
@@ -240,13 +334,29 @@ impl Ui {
         main.on_open_folder(self.action_with(|ui, id: i32| {
             ui.send(Command::OpenFolder(id.into()));
         }));
-        main.on_copy_link(self.action_with(|ui, id: i32| ui.send(Command::CopyLink(id.into()))));
-        main.on_pause_all(self.action(|ui| ui.send(Command::PauseAll)));
-        main.on_resume_all(self.action(|ui| ui.send(Command::ResumeAll)));
-        main.on_set_limit(self.action_with(|ui, index| ui.set_limit(index)));
-        main.on_quit(self.action(|ui| ui.quit()));
+        let ui = Rc::downgrade(self);
+        main.on_replace_link(move |id, link| {
+            if let Some(ui) = ui.upgrade() {
+                ui.send(Command::ReplaceLink(id.into(), link.into()));
+            }
+        });
+        main.on_set_filter(self.action_with(|ui, index| ui.set_filter(index)));
+        let ui = Rc::downgrade(self);
+        main.on_open_menu(move |right, top, height| {
+            if let Some(ui) = ui.upgrade() {
+                ui.open_menu(Page::Main, right, top, top + height);
+            }
+        });
+        let ui = Rc::downgrade(self);
+        main.on_open_row_menu(move |x, y| {
+            if let Some(ui) = ui.upgrade() {
+                ui.open_menu(Page::Download, x, y, y);
+            }
+        });
+        main.on_menu_selected(self.action_with(|ui, index| ui.select(index)));
         Ok(Window {
             main,
+            all: RefCell::default(),
             rows,
             chosen: Cell::new(0),
         })
@@ -265,7 +375,7 @@ impl Ui {
         tray.on_resume_all(self.action(|ui| ui.send(Command::ResumeAll)));
         tray.on_set_limit(self.action_with(|ui, index| ui.set_limit(index)));
         tray.on_set_autostart(self.action_with(|ui, on| ui.set_autostart(on)));
-        tray.on_quit(self.action(|ui| ui.quit()));
+        tray.on_quit(self.action(|ui| ui.end(Command::Quit)));
     }
 
     /// Makes a callback that doesn't keep the interface alive.
@@ -300,17 +410,28 @@ impl Ui {
         let Some(window) = self.window.take() else {
             return;
         };
+        self.close_menu();
         self.close_adding();
         self.close_settings();
         self.send(Command::Closed);
         let shown = window.main.window();
         if !shown.is_minimized() && !shown.is_maximized() {
-            self.place.set(Some((shown.position(), shown.size())));
+            let (at, size) = (shown.position(), shown.size());
+            let place = Some(Place {
+                x: at.x,
+                y: at.y,
+                width: size.width,
+                height: size.height,
+            });
+            if self.settings.borrow().window != place {
+                self.change_settings(|settings| settings.window = place);
+            }
         }
         discard(window.main);
     }
 
-    fn quit(&self) {
+    /// Ends the app with one of the two commands for that.
+    fn end(&self, how: Command) {
         if !self.quitting.replace(true) {
             self.close();
             // Unanswered questions change nothing: those downloads stay.
@@ -318,34 +439,94 @@ impl Ui {
             if let Some(asking) = self.asking.take() {
                 discard(asking.main);
             }
-            self.send(Command::Quit);
+            self.send(how);
         }
     }
 
     fn set_limit(&self, index: i32) {
-        let index = usize::try_from(index).unwrap_or(0);
-        if let Some((_, limit)) = LIMITS.get(index) {
-            self.limit.set(index);
-            self.send(Command::Limit(*limit));
+        if let Some(limit) = usize::try_from(index).ok().and_then(|i| LIMITS.get(i)) {
+            self.change_settings(|settings| settings.speed_limit = *limit);
         }
         self.show_limits();
+    }
+
+    fn set_filter(&self, index: i32) {
+        let categories = &self.lists.borrow().categories;
+        let filter = match usize::try_from(index).unwrap_or(0) {
+            0 => Filter::All,
+            index => categories
+                .get(index - 1)
+                .map_or(Filter::Other, |category| Filter::Category(category.id)),
+        };
+        self.filter.set(filter);
+        self.show_filters();
+        self.show_filtered();
+    }
+
+    fn show_filters(&self) {
+        let window = self.window.borrow();
+        let Some(window) = &*window else {
+            return;
+        };
+        window.main.set_filters(model(self.filter_choices()));
+        window.main.set_filtered(self.filter.get() != Filter::All);
+    }
+
+    fn filter_choices(&self) -> Vec<Choice> {
+        let filter = self.filter.get();
+        let mut choices = vec![choice(tr("All"), filter == Filter::All)];
+        for category in &self.lists.borrow().categories {
+            let chosen = filter == Filter::Category(category.id);
+            choices.push(choice(tr(&category.name), chosen));
+        }
+        choices.push(choice(tr("Other"), filter == Filter::Other));
+        choices
+    }
+
+    /// Shows the downloads that the filter lets through.
+    fn show_filtered(&self) {
+        if let Some(window) = &*self.window.borrow() {
+            let filter = self.filter.get();
+            let mut rows = window.all.borrow().clone();
+            rows.retain(|row| match filter {
+                Filter::All => true,
+                Filter::Category(id) => Id::from(row.category) == id,
+                Filter::Other => row.category == 0,
+            });
+            update_rows(&window.rows, rows);
+            window.show_chosen();
+        }
+    }
+
+    /// The category at a place in a list that starts with none.
+    fn category_at(&self, index: i32) -> Option<Id> {
+        let index = usize::try_from(index).ok()?.checked_sub(1)?;
+        let lists = self.lists.borrow();
+        lists.categories.get(index).map(|category| category.id)
+    }
+
+    /// The folder of a category, or the usual one.
+    fn folder_of(&self, category: Option<Id>) -> PathBuf {
+        self.lists
+            .borrow()
+            .categories
+            .iter()
+            .find(|known| Some(known.id) == category)
+            .and_then(|known| known.folder.clone())
+            .unwrap_or_else(|| self.folder())
     }
 
     /// Gives the menus a new list each time: clicking an item changes its own
     /// mark for good.
     fn show_limits(&self) {
-        let choices = || {
-            let choice = |(index, (title, _)): (usize, &(&str, _))| LimitChoice {
-                title: (*title).into(),
-                chosen: index == self.limit.get(),
-            };
-            ModelRc::new(VecModel::from_iter(LIMITS.iter().enumerate().map(choice)))
-        };
+        let now = self.settings.borrow().speed_limit;
+        let choices = || model(limit_choices(now));
         if let Some(tray) = &self.tray {
             tray.set_limits(choices());
         }
-        if let Some(window) = &*self.window.borrow() {
-            window.main.set_limits(choices());
+        if let Some(open) = &*self.settings_window.borrow() {
+            open.main.set_limits(choices());
+            open.main.set_limit(limit_text(now).into());
         }
     }
 
@@ -365,19 +546,23 @@ impl Ui {
         match link {
             // The same link again is more likely an old one, still copied.
             Some(link) if start && *self.last_link.borrow() != link => {
-                self.add(link, self.folder());
+                let new = NewDownload {
+                    sort: Sort::Folder,
+                    ..NewDownload::new(link, self.folder())
+                };
+                self.add(new, When::Now);
             }
             _ => {
                 if let Err(error) = self.open_adding(link.unwrap_or_default()) {
-                    self.show_notice(&format!("The window can't be opened: {error}"));
+                    self.show_notice(&format!("The window can't be opened: {error}."));
                 }
             }
         }
     }
 
-    fn add(&self, link: &str, folder: PathBuf) {
-        self.last_link.replace(link.into());
-        self.send(Command::Add(link.into(), folder));
+    fn add(&self, new: NewDownload, when: When) {
+        self.last_link.replace(new.url.clone());
+        self.send(Command::Add(new, when));
     }
 
     fn open_adding(self: &Rc<Self>, link: &str) -> Result<(), PlatformError> {
@@ -389,14 +574,23 @@ impl Ui {
                 CloseRequestResponse::HideWindow
             }));
             main.on_link_edited(self.action(|ui| ui.link_edited(TYPING)));
-            main.on_download(self.action(|ui| ui.download()));
+            main.on_download(self.action(|ui| ui.download(When::Now)));
+            main.on_queue(self.action(|ui| ui.download(When::Queued)));
+            main.on_set_category(self.action_with(|ui, index| {
+                let category = ui.category_at(index);
+                if let Some(adding) = &*ui.adding.borrow() {
+                    adding.category.set(Some(category));
+                }
+                ui.show_place();
+            }));
             main.on_pick_folder(self.action(|ui| {
                 if let Some(adding) = &*ui.adding.borrow() {
-                    let start = adding.folder.borrow().clone();
+                    let start = ui.place_of(adding).1;
                     ui.pick_folder(&adding.main, &start, |ui, folder| {
                         if let Some(adding) = &*ui.adding.borrow() {
-                            adding.show_folder(folder);
+                            adding.folder.replace(Some(folder));
                         }
+                        ui.show_place();
                     });
                 }
             }));
@@ -405,11 +599,12 @@ impl Ui {
             let adding = Adding {
                 main,
                 folder: RefCell::default(),
+                category: Cell::default(),
                 asked: RefCell::default(),
                 typing: Timer::default(),
             };
-            adding.show_folder(self.folder());
             self.adding.replace(Some(adding));
+            self.show_place();
         }
         if let Some(adding) = &*self.adding.borrow() {
             // Keep what the user typed, unless there is something better.
@@ -421,6 +616,34 @@ impl Ui {
         }
         self.link_edited(Duration::ZERO);
         Ok(())
+    }
+
+    /// Where a new download would go: what the user chose, or what fits the
+    /// name that its server gave.
+    fn place_of(&self, adding: &Adding) -> (Option<Id>, PathBuf) {
+        let name = adding.main.get_name();
+        let category = adding.category.get().unwrap_or_else(|| {
+            let lists = self.lists.borrow();
+            let fits = lists.categories.iter().find(|one| one.fits(&name));
+            fits.map(|category| category.id)
+        });
+        let folder = adding.folder.borrow().clone();
+        (category, folder.unwrap_or_else(|| self.folder_of(category)))
+    }
+
+    /// Shows the category and the folder of the new download.
+    fn show_place(&self) {
+        if let Some(adding) = &*self.adding.borrow() {
+            let (category, folder) = self.place_of(adding);
+            let unknown = adding.category.get().is_none() && adding.main.get_name().is_empty();
+            show_place(&adding.main, &self.lists.borrow(), category, &folder);
+            if unknown {
+                adding.main.set_category(tr("By file type").into());
+                let mut choices = category_choices(&self.lists.borrow(), None);
+                choices[0].chosen = false;
+                adding.main.set_categories(model(choices));
+            }
+        }
     }
 
     fn close_adding(&self) {
@@ -446,13 +669,13 @@ impl Ui {
         let good = view::is_link(link);
         adding.main.set_ready(good);
         let note = if good {
-            "Asking the server…"
+            tr("Asking the server…")
         } else if link.is_empty() {
-            "Its name and size will show here."
+            tr("Its name and size will show here.")
         } else {
-            "Only http and https links work."
+            tr("Only http and https links work.")
         };
-        adding.show_note(note, false);
+        adding.show_note(&note, false);
         if good {
             let link = link.to_owned();
             let ui = Rc::downgrade(self);
@@ -471,32 +694,43 @@ impl Ui {
 
     /// Shows what a server said about a link, if that's still the link.
     pub fn show_preview(&self, link: &str, answer: Result<Preview, String>) {
-        let adding = self.adding.borrow();
-        let Some(adding) = adding.as_ref().filter(|now| *now.asked.borrow() == link) else {
-            return;
-        };
-        match answer {
-            Ok(preview) => {
-                adding.main.set_size(size_text(preview.size).into());
-                adding.main.set_name(preview.file_name.into());
+        {
+            let adding = self.adding.borrow();
+            let Some(adding) = adding.as_ref().filter(|now| *now.asked.borrow() == link) else {
+                return;
+            };
+            match answer {
+                Ok(preview) => {
+                    adding.main.set_size(size_text(preview.size).into());
+                    adding.main.set_name(preview.file_name.into());
+                }
+                Err(problem) => adding.show_note(&sentence(&problem), true),
             }
-            Err(problem) => adding.show_note(&problem, true),
         }
+        self.show_place();
     }
 
-    fn download(&self) {
-        let Some((link, folder, start)) = self.adding.borrow().as_ref().map(|adding| {
-            let folder = adding.folder.borrow().clone();
-            (
-                adding.main.get_link(),
-                folder,
-                adding.main.get_stop_asking(),
-            )
+    fn download(&self, when: When) {
+        let Some((new, start)) = self.adding.borrow().as_ref().map(|adding| {
+            let (category, folder) = self.place_of(adding);
+            let link = adding.main.get_link();
+            let mut new = NewDownload::new(link.trim(), folder);
+            new.category = category;
+            // The name can still turn out to be another one.
+            if adding.category.get().is_none() {
+                new.category = None;
+                new.sort = Sort::Category;
+                if adding.folder.borrow().is_none() {
+                    new.folder = self.folder();
+                    new.sort = Sort::Folder;
+                }
+            }
+            (new, adding.main.get_stop_asking())
         }) else {
             return;
         };
         self.close_adding();
-        self.add(link.trim(), folder);
+        self.add(new, when);
         if self.settings.borrow().start_without_asking != start {
             self.change_settings(|settings| settings.start_without_asking = start);
         }
@@ -520,7 +754,8 @@ impl Ui {
                     Err(error) => tracing::error!("a question can't be shown: {error}"),
                 }
             }
-            self.send(Command::Accept(question.id, self.folder()));
+            let Question { id, category, .. } = question;
+            self.send(Command::Accept(id, question.folder, category));
         }
     }
 
@@ -537,13 +772,25 @@ impl Ui {
             CloseRequestResponse::HideWindow
         }));
         main.on_download(self.action(|ui| ui.accept()));
+        main.on_set_category(self.action_with(|ui, index| {
+            let category = ui.category_at(index);
+            if let Some(asking) = &*ui.asking.borrow() {
+                asking.category.set(category);
+                if !asking.folder_chosen.get() {
+                    asking.folder.replace(ui.folder_of(category));
+                }
+                asking.show_place(&ui.lists.borrow());
+            }
+        }));
         main.on_pick_folder(self.action(|ui| {
             if let Some(asking) = &*ui.asking.borrow() {
                 let (id, start) = (asking.id, asking.folder.borrow().clone());
                 ui.pick_folder(&asking.main, &start, move |ui, folder| {
                     let asking = ui.asking.borrow();
                     if let Some(asking) = asking.as_ref().filter(|now| now.id == id) {
-                        asking.show_folder(folder);
+                        asking.folder.replace(folder);
+                        asking.folder_chosen.set(true);
+                        asking.show_place(&ui.lists.borrow());
                     }
                 });
             }
@@ -551,9 +798,11 @@ impl Ui {
         let asking = Asking {
             main,
             id: question.id,
-            folder: RefCell::default(),
+            folder: RefCell::new(question.folder.clone()),
+            category: Cell::new(question.category),
+            folder_chosen: Cell::new(false),
         };
-        asking.show_folder(self.folder());
+        asking.show_place(&self.lists.borrow());
         self.show_in_middle(&asking);
         self.asking.replace(Some(asking));
         Ok(())
@@ -601,7 +850,8 @@ impl Ui {
         let Some(asking) = self.asking.take() else {
             return;
         };
-        self.send(Command::Accept(asking.id, asking.folder.take()));
+        let (folder, category) = (asking.folder.take(), asking.category.get());
+        self.send(Command::Accept(asking.id, folder, category));
         if asking.main.get_stop_asking() {
             self.change_settings(|settings| settings.start_without_asking = true);
         }
@@ -631,7 +881,7 @@ impl Ui {
 
     fn open_settings(self: &Rc<Self>) {
         if let Err(error) = self.try_open_settings() {
-            self.show_notice(&format!("The settings can't be opened: {error}"));
+            self.show_notice(&format!("The settings can't be opened: {error}."));
         }
     }
 
@@ -643,8 +893,8 @@ impl Ui {
                 CloseRequestResponse::HideWindow
             }));
             main.on_pick_folder(self.action(|ui| {
-                if let Some(main) = &*ui.settings_window.borrow() {
-                    ui.pick_folder(main, &ui.folder(), |ui, folder| {
+                if let Some(open) = &*ui.settings_window.borrow() {
+                    ui.pick_folder(&open.main, &ui.folder(), |ui, folder| {
                         ui.change_settings(|settings| settings.folder = Some(folder));
                     });
                 }
@@ -662,22 +912,504 @@ impl Ui {
                     };
                 });
             }));
-            self.settings_window.replace(Some(main));
+            self.connect_settings(&main);
+            let names = words::LANGUAGES.map(|(_, name)| SharedString::from(name));
+            main.set_languages(ModelRc::from(names));
+            main.set_version(env!("CARGO_PKG_VERSION").into());
+            main.set_can_update(oxihaul_platform::updater().is_some());
+            main.set_has_licences(licences().is_some());
+            self.settings_window.replace(Some(SettingsOpen {
+                main,
+                category: RefCell::default(),
+                site: RefCell::default(),
+            }));
             self.show_settings();
             self.show_autostart();
-            if let Some(main) = &*self.settings_window.borrow() {
+            self.show_limits();
+            self.show_left_types();
+            self.choose_category(0);
+            self.choose_site(0);
+            self.show_known_news();
+            if let Some(SettingsOpen { main, .. }) = &*self.settings_window.borrow() {
                 self.show_over_main(main, main.get_wanted_width(), main.get_wanted_height());
             }
         }
-        if let Some(main) = &*self.settings_window.borrow() {
-            focus(main);
+        if let Some(open) = &*self.settings_window.borrow() {
+            focus(&open.main);
         }
         Ok(())
     }
 
+    fn connect_settings(self: &Rc<Self>, main: &SettingsWindow) {
+        main.on_set_language(self.action_with(|ui, index| ui.set_language(index)));
+        main.on_set_at_once(self.action_with(|ui, count: i32| {
+            ui.change_settings(|settings| settings.at_once = count.cast_unsigned());
+        }));
+        main.on_set_connections(self.action_with(|ui, count: i32| {
+            ui.change_settings(|settings| settings.connections = Some(count.cast_unsigned()));
+        }));
+        main.on_set_limit(self.action_with(|ui, index| ui.set_limit(index)));
+
+        main.on_choose_category(self.action_with(|ui, index| ui.choose_category(index)));
+        main.on_add_category(self.action(|ui| ui.choose_category(-1)));
+        main.on_save_category(self.action(|ui| ui.save_category()));
+        main.on_remove_category(self.action(|ui| {
+            if let Some(open) = &*ui.settings_window.borrow() {
+                ui.send(Command::RemoveCategory(open.category.borrow().id));
+            }
+        }));
+        main.on_pick_category_folder(self.action(|ui| {
+            if let Some(open) = &*ui.settings_window.borrow() {
+                let id = open.category.borrow().id;
+                let start = ui.folder_of(Some(id));
+                ui.pick_folder(&open.main, &start, move |ui, folder| {
+                    let open = ui.settings_window.borrow();
+                    let same = |open: &&SettingsOpen| open.category.borrow().id == id;
+                    if let Some(open) = open.as_ref().filter(same) {
+                        open.set_category_folder(Some(folder));
+                        open.main.set_category_changed(true);
+                    }
+                });
+            }
+        }));
+        main.on_clear_category_folder(self.action(|ui| {
+            if let Some(open) = &*ui.settings_window.borrow() {
+                open.set_category_folder(None);
+                open.main.set_category_changed(true);
+            }
+        }));
+
+        main.on_save_left_types(self.action(|ui| {
+            let typed = ui
+                .settings_window
+                .borrow()
+                .as_ref()
+                .map(|open| open.main.get_left_types());
+            if let Some(typed) = typed {
+                ui.change_settings(|settings| settings.left_types = tidy_types(&typed));
+                ui.show_left_types();
+            }
+        }));
+        main.on_choose_site(self.action_with(|ui, index| ui.choose_site(index)));
+        main.on_add_site(self.action(|ui| ui.choose_site(-1)));
+        main.on_save_site(self.action(|ui| ui.save_site()));
+        main.on_remove_site(self.action(|ui| {
+            if let Some(open) = &*ui.settings_window.borrow()
+                && let Some(site) = open.site.borrow().clone()
+            {
+                ui.send(Command::RemoveSite(site));
+            }
+        }));
+
+        main.on_check_update(self.action(|ui| {
+            ui.show_news(News::Checking);
+            ui.send(Command::CheckUpdate);
+        }));
+        main.on_install_update(self.action(|ui| {
+            let news = ui.news.borrow().clone();
+            if let Some(News::Available(version)) = news {
+                ui.show_news(News::Loading(version, 0.0));
+                ui.send(Command::InstallUpdate(version));
+            }
+        }));
+        main.on_open_news(self.action(|ui| ui.send(Command::OpenPage(update::NEWS))));
+        main.on_open_licences(self.action(|ui| {
+            if let Some(file) = licences() {
+                ui.send(Command::OpenOwn(file));
+            }
+        }));
+    }
+
     fn close_settings(&self) {
-        if let Some(main) = self.settings_window.take() {
-            discard(main);
+        if let Some(open) = self.settings_window.take() {
+            discard(open.main);
+        }
+    }
+
+    fn set_language(&self, index: i32) {
+        let index = usize::try_from(index).unwrap_or(0);
+        let Some((code, _)) = words::LANGUAGES.get(index) else {
+            return;
+        };
+        words::choose(Some(code));
+        apply_language();
+        self.change_settings(|settings| settings.language = Some((*code).into()));
+        // What was put together here doesn't follow by itself.
+        self.show_limits();
+        self.show_filters();
+        self.show_place();
+        if let Some(asking) = &*self.asking.borrow() {
+            asking.show_place(&self.lists.borrow());
+        }
+        self.show_category_names();
+        // Except for what the user is typing there.
+        if let Some(open) = &*self.settings_window.borrow()
+            && !open.main.get_category_changed()
+        {
+            open.show_category();
+        }
+    }
+
+    /// Shows changed categories and rules.
+    pub fn show_lists(&self, lists: Lists) {
+        self.lists.replace(lists);
+        if let Filter::Category(id) = self.filter.get()
+            && !self
+                .lists
+                .borrow()
+                .categories
+                .iter()
+                .any(|one| one.id == id)
+        {
+            self.filter.set(Filter::All);
+        }
+        self.show_filters();
+        self.show_filtered();
+        self.show_place();
+    }
+
+    /// Shows a category in the settings. An index outside the list stands for a
+    /// new one.
+    pub fn choose_category(&self, index: i32) {
+        if let Some(open) = &*self.settings_window.borrow() {
+            let lists = self.lists.borrow();
+            let known = usize::try_from(index)
+                .ok()
+                .and_then(|index| lists.categories.get(index));
+            open.category.replace(known.cloned().unwrap_or_default());
+            open.main.set_problem(SharedString::new());
+            open.show_category();
+        }
+        self.show_category_names();
+    }
+
+    pub fn choose_category_with(&self, id: Id) {
+        let place = self
+            .lists
+            .borrow()
+            .categories
+            .iter()
+            .position(|one| one.id == id);
+        self.choose_category(index_of(place));
+    }
+
+    fn show_category_names(&self) {
+        if let Some(open) = &*self.settings_window.borrow() {
+            let now = open.category.borrow().id;
+            let lists = self.lists.borrow();
+            let names = lists.categories.iter();
+            let names = names.map(|one| choice(tr(&one.name), one.id == now));
+            open.main.set_categories(model(names.collect()));
+        }
+    }
+
+    fn save_category(&self) {
+        if let Some(open) = &*self.settings_window.borrow() {
+            let mut category = open.category.borrow().clone();
+            let name = open.main.get_category_name();
+            // An untouched name stays in English, so it follows the language.
+            if name != tr(&category.name) {
+                category.name = name.into();
+            }
+            category.extensions = open.main.get_category_types().into();
+            open.main.set_problem(SharedString::new());
+            self.send(Command::SaveCategory(category));
+        }
+    }
+
+    fn show_left_types(&self) {
+        if let Some(open) = &*self.settings_window.borrow() {
+            let types = self.settings.borrow().left_types.clone();
+            open.main.set_left_types(types.into());
+            open.main.set_left_types_changed(false);
+        }
+    }
+
+    /// Shows a rule in the settings. An index outside the list stands for a new
+    /// one.
+    pub fn choose_site(&self, index: i32) {
+        if let Some(SettingsOpen { main, site, .. }) = &*self.settings_window.borrow() {
+            let lists = self.lists.borrow();
+            let known = usize::try_from(index)
+                .ok()
+                .and_then(|index| lists.sites.get(index));
+            site.replace(known.map(|rule| rule.site.clone()));
+            let rule = known.cloned().unwrap_or_default();
+            main.set_new_site(known.is_none());
+            main.set_site(rule.site.as_str().into());
+            main.set_site_connections(rule.connections.unwrap_or(0).cast_signed());
+            main.set_site_left(rule.never_catch);
+            main.set_site_changed(false);
+            main.set_problem(SharedString::new());
+            let names = lists.sites.iter();
+            let names = names.map(|one| choice(one.site.clone(), one.site == rule.site));
+            main.set_sites(model(names.collect()));
+        }
+    }
+
+    pub fn choose_site_with(&self, site: &str) {
+        let place = self
+            .lists
+            .borrow()
+            .sites
+            .iter()
+            .position(|one| one.site == site);
+        self.choose_site(index_of(place));
+    }
+
+    fn save_site(&self) {
+        if let Some(SettingsOpen { main, site, .. }) = &*self.settings_window.borrow() {
+            let most = main.get_site_connections();
+            let rule = SiteRule {
+                site: main.get_site().into(),
+                connections: (most > 0).then(|| most.cast_unsigned()),
+                never_catch: main.get_site_left(),
+            };
+            main.set_problem(SharedString::new());
+            self.send(Command::SaveSite(rule, site.borrow().clone()));
+        }
+    }
+
+    /// Shows why something in the settings didn't work.
+    pub fn show_problem(&self, text: &str) {
+        if let Some(open) = &*self.settings_window.borrow() {
+            open.main.set_problem(sentence(text).into());
+        }
+    }
+
+    pub fn show_news(&self, news: News) {
+        if let News::Failed(message) = &news {
+            tracing::warn!("no update: {message}");
+            self.show_problem(message);
+        } else {
+            self.show_problem("");
+        }
+        self.news.replace(Some(news));
+        self.show_known_news();
+    }
+
+    fn show_known_news(&self) {
+        let open = self.settings_window.borrow();
+        let news = self.news.borrow();
+        let (Some(SettingsOpen { main, .. }), Some(news)) = (&*open, &*news) else {
+            return;
+        };
+        if let News::Available(version) | News::Loading(version, _) = news {
+            main.set_newer(version.to_string().into());
+        }
+        if let News::Loading(_, loaded) = news {
+            main.set_loaded(*loaded);
+        }
+        main.set_update(match news {
+            News::Checking => Update::Checking,
+            News::Newest => Update::Newest,
+            News::NoneYet => Update::NoneYet,
+            News::Available(_) => Update::Available,
+            News::Loading(..) => Update::Loading,
+            News::Installing => Update::Installing,
+            News::Failed(_) => Update::Failed,
+        });
+    }
+
+    /// Opens one of the main window's menus. The place is in that window, with
+    /// both edges of the button for a menu that hangs from one.
+    fn open_menu(self: &Rc<Self>, page: Page, x: f32, above: f32, below: f32) {
+        self.close_menu();
+        let left = self.menu_left.take();
+        if page == Page::Main && left.is_some_and(|left| left.elapsed() < SAME_CLICK) {
+            return;
+        }
+        let window = self.window.borrow();
+        let Some(Window { main, chosen, .. }) = &*window else {
+            return;
+        };
+        // Some systems don't let a program place its windows.
+        let corner = main.window().with_winit_window(|window| {
+            window.outer_position().ok()?;
+            window.inner_position().ok()
+        });
+        let right = page == Page::Main;
+        let (own, spot) = if let Some(corner) = corner.flatten() {
+            let scale = main.window().scale_factor();
+            #[allow(clippy::cast_possible_truncation)]
+            let pixels = |length: f32| (length * scale) as i32;
+            let spot = Spot {
+                x: corner.x + pixels(x),
+                below: corner.y + pixels(below),
+                above: corner.y + pixels(above),
+                right,
+            };
+            match self.create_menu() {
+                Ok(own) => (Some(own), spot),
+                Err(error) => {
+                    tracing::error!("the menu can't be opened: {error}");
+                    return;
+                }
+            }
+        } else {
+            let spot = Spot {
+                x: 0,
+                below: 0,
+                above: 0,
+                right,
+            };
+            (None, spot)
+        };
+        let shown = own.as_ref().map(MenuWindow::clone_strong);
+        self.menu.replace(Some(Menu {
+            own,
+            page,
+            items: Vec::new(),
+            id: chosen.get(),
+            spot,
+        }));
+        self.show_page(page);
+        if let Some(shown) = shown {
+            self.show_owned(&shown);
+        } else {
+            let x = if right { x - MENU_WIDTH } else { x };
+            main.invoke_show_menu(x, below);
+        }
+    }
+
+    fn create_menu(self: &Rc<Self>) -> Result<MenuWindow, PlatformError> {
+        let own = MenuWindow::new()?;
+        own.set_appearance(self.appearance());
+        own.on_selected(self.action_with(|ui, index| ui.select(index)));
+        own.on_closed(self.action(|ui| ui.close_menu()));
+        own.window().on_close_requested(self.action(|ui| {
+            ui.close_menu();
+            CloseRequestResponse::HideWindow
+        }));
+        let ui = Rc::downgrade(self);
+        own.window().on_winit_window_event(move |_, event| {
+            if matches!(event, winit::event::WindowEvent::Focused(false))
+                && let Some(ui) = ui.upgrade()
+            {
+                let page = ui.menu.borrow().as_ref().map(|menu| menu.page);
+                if page.is_some_and(|page| page.parent().unwrap_or(page) == Page::Main) {
+                    ui.menu_left.set(Some(Instant::now()));
+                }
+                ui.close_menu();
+            }
+            EventResult::Propagate
+        });
+        Ok(own)
+    }
+
+    fn close_menu(&self) {
+        if let Some(menu) = self.menu.take() {
+            if let Some(own) = menu.own {
+                discard(own);
+            } else if let Some(window) = &*self.window.borrow() {
+                window.main.invoke_close_menu();
+            }
+        }
+    }
+
+    /// Fills the open menu.
+    fn show_page(&self, page: Page) {
+        let mut open = self.menu.borrow_mut();
+        let window = self.window.borrow();
+        let (Some(open), Some(window)) = (&mut *open, &*window) else {
+            return;
+        };
+        let texts = |choices: Vec<Choice>| {
+            let texts = choices.into_iter();
+            texts.map(|one| (one.title.into(), one.chosen))
+        };
+        let row = window.rows.iter().find(|row| row.id == open.id);
+        let row = row.unwrap_or_default();
+        open.items = match page {
+            Page::Main => menu::main(),
+            Page::Download => menu::download(&row),
+            Page::Show => menu::choices(page, texts(self.filter_choices()), Deed::Filter),
+            Page::Limits => {
+                let limits = limit_choices(self.settings.borrow().speed_limit);
+                menu::choices(page, texts(limits), Deed::Limit)
+            }
+            Page::Categories => {
+                let now = Some(Id::from(row.category)).filter(|id| *id != 0);
+                let categories = category_choices(&self.lists.borrow(), now);
+                menu::choices(page, texts(categories), Deed::Category)
+            }
+        };
+        open.page = page;
+        let (entries, height) = menu_entries(&open.items);
+        let inner = page.parent().is_some();
+        let Some(own) = &open.own else {
+            window.main.set_entries(model(entries));
+            window.main.set_entries_height(height);
+            window.main.set_inner_menu(inner);
+            return;
+        };
+        own.set_entries(model(entries));
+        own.set_entries_height(height);
+        own.set_inner(inner);
+        let main = window.main.window();
+        let scale = main.scale_factor();
+        #[allow(clippy::cast_possible_truncation)]
+        let pixels = |length: f32| (length * scale).round() as i32;
+        let size = (pixels(MENU_WIDTH), pixels(height + MENU_EDGE));
+        let screen = main.with_winit_window(|window| {
+            let screen = window.current_monitor()?;
+            let (start, size) = (screen.position(), screen.size());
+            let end = (
+                start.x + size.width.cast_signed(),
+                start.y + size.height.cast_signed(),
+            );
+            Some((start.x, start.y, end.0, end.1))
+        });
+        let everywhere = (i32::MIN, i32::MIN, i32::MAX, i32::MAX);
+        let (x, y) = menu::place(open.spot, size, screen.flatten().unwrap_or(everywhere));
+        own.window().set_position(PhysicalPosition::new(x, y));
+    }
+
+    /// Does what an item of the open menu is for.
+    fn select(self: &Rc<Self>, index: i32) {
+        let picked = self.menu.borrow().as_ref().and_then(|menu| {
+            let item = menu.items.get(usize::try_from(index).ok()?)?;
+            Some((item.deed, menu.id))
+        });
+        let Some((deed, id)) = picked else {
+            return;
+        };
+        if let Deed::Turn(page) = deed {
+            self.show_page(page);
+            return;
+        }
+        self.close_menu();
+        let download = Id::from(id);
+        // The questions are about the chosen one.
+        let ask = |ask: fn(&MainWindow)| {
+            self.choose(id);
+            if let Some(window) = &*self.window.borrow()
+                && window.chosen.get() == window.main.get_current().id
+            {
+                ask(&window.main);
+            }
+        };
+        match deed {
+            Deed::Turn(_) => {}
+            Deed::PauseAll => self.send(Command::PauseAll),
+            Deed::ResumeAll => self.send(Command::ResumeAll),
+            Deed::Filter(index) => self.set_filter(index),
+            Deed::Limit(index) => self.set_limit(index),
+            Deed::Category(index) => {
+                self.send(Command::SetCategory(download, self.category_at(index)));
+            }
+            Deed::Settings => self.open_settings(),
+            Deed::Quit => self.end(Command::Quit),
+            Deed::Pause => self.send(Command::Pause(download)),
+            Deed::Resume => self.send(Command::Resume(download)),
+            Deed::QueueFirst => self.send(Command::QueueFirst(download)),
+            Deed::OpenFile => self.send(Command::OpenFile(download)),
+            Deed::OpenFolder => self.send(Command::OpenFolder(download)),
+            Deed::CopyLink => self.send(Command::CopyLink(download)),
+            Deed::ReplaceLink => ask(MainWindow::invoke_ask_link),
+            Deed::Restart => ask(|main| main.set_bar(Bar::Restart)),
+            Deed::Remove => ask(MainWindow::invoke_ask_remove),
+            Deed::DeleteFile => ask(|main| main.set_bar(Bar::DeleteFile)),
         }
     }
 
@@ -704,7 +1436,14 @@ impl Ui {
             }
             small.window().set_position(PhysicalPosition::new(x, y));
         }
-        let owner = owner.map(ComponentHandle::as_weak);
+        drop(window);
+        self.show_owned(small);
+    }
+
+    /// Shows a window that belongs to the main one.
+    fn show_owned(&self, small: &(impl ComponentHandle + 'static)) {
+        let window = self.window.borrow();
+        let owner = window.as_ref().map(|window| window.main.as_weak());
         let small = small.as_weak();
         // By then the system has made the window, still hidden. One that gets
         // its owner before it shows never flashes in the taskbar.
@@ -791,16 +1530,21 @@ impl Ui {
         if let Some(asking) = &*self.asking.borrow() {
             asking.main.set_appearance(appearance);
         }
-        if let Some(main) = &*self.settings_window.borrow() {
+        if let Some(SettingsOpen { main, .. }) = &*self.settings_window.borrow() {
+            let settings = self.settings.borrow();
             main.set_appearance(appearance);
             main.set_folder(view::short_path(&self.folder(), PATH_LENGTH).into());
-            main.set_start_without_asking(self.settings.borrow().start_without_asking);
+            main.set_language(index_of(Some(words::chosen())));
+            main.set_start_without_asking(settings.start_without_asking);
+            main.set_at_once(settings.at_once.cast_signed());
+            let connections = settings.connections.unwrap_or(DEFAULT_CONNECTIONS);
+            main.set_connections(connections.cast_signed());
         }
     }
 
     fn set_autostart(&self, on: bool) {
         if let Err(error) = oxihaul_platform::set_autostart(on) {
-            self.show_notice(&format!("Starting at login can't be changed: {error}"));
+            self.show_notice(&format!("Starting at login can't be changed: {error}."));
         }
         self.show_autostart();
     }
@@ -814,7 +1558,7 @@ impl Ui {
             tray.set_autostart_supported(supported);
             tray.set_autostart(on);
         }
-        if let Some(main) = &*self.settings_window.borrow() {
+        if let Some(SettingsOpen { main, .. }) = &*self.settings_window.borrow() {
             main.set_autostart_supported(supported);
             main.set_autostart(on);
         }
@@ -829,7 +1573,7 @@ impl Ui {
     /// Shows an error in the window, if it's open.
     pub fn show_notice(&self, text: &str) {
         if let Some(window) = &*self.window.borrow() {
-            window.main.set_notice(text.into());
+            window.main.set_notice(sentence(text).into());
         }
     }
 
@@ -840,14 +1584,18 @@ impl Ui {
     }
 
     pub fn show_rows(&self, rows: Vec<Row>, speed: &str) {
-        let window = self.window.borrow();
-        let Some(window) = &*window else {
-            return;
-        };
-        update(&window.rows, rows);
-        window.main.set_total_speed(speed.into());
-        window.main.set_loaded(true);
-        window.show_chosen();
+        if let Some(window) = &*self.window.borrow() {
+            window.all.replace(rows);
+            window.main.set_total_speed(speed.into());
+            window.main.set_loaded(true);
+        }
+        self.show_filtered();
+    }
+
+    /// Chooses a download that was just added, and makes sure that it shows.
+    pub fn choose_new(&self, id: i32) {
+        self.set_filter(0);
+        self.choose(id);
     }
 
     pub fn choose(&self, id: i32) {
@@ -861,13 +1609,28 @@ impl Ui {
     }
 }
 
-impl Adding {
-    fn show_folder(&self, folder: PathBuf) {
-        self.main
-            .set_folder(view::short_path(&folder, PATH_LENGTH).into());
-        self.folder.replace(folder);
+impl SettingsOpen {
+    fn show_category(&self) {
+        let category = self.category.borrow().clone();
+        self.main.set_new_category(category.id == 0);
+        self.main.set_category_name(tr(&category.name).into());
+        self.main.set_category_types(category.extensions.into());
+        self.set_category_folder(category.folder);
+        self.main.set_category_changed(false);
     }
 
+    fn set_category_folder(&self, folder: Option<PathBuf>) {
+        let short = folder
+            .as_deref()
+            .map(|folder| view::short_path(folder, SHORT_PATH_LENGTH));
+        self.main.set_category_has_folder(short.is_some());
+        self.main
+            .set_category_folder(short.unwrap_or_default().into());
+        self.category.borrow_mut().folder = folder;
+    }
+}
+
+impl Adding {
     /// Shows something in place of a file's name and size.
     fn show_note(&self, note: &str, failed: bool) {
         self.main.set_name(SharedString::new());
@@ -877,10 +1640,13 @@ impl Adding {
 }
 
 impl Asking {
-    fn show_folder(&self, folder: PathBuf) {
-        self.main
-            .set_folder(view::short_path(&folder, PATH_LENGTH).into());
-        self.folder.replace(folder);
+    fn show_place(&self, lists: &Lists) {
+        show_place(
+            &self.main,
+            lists,
+            self.category.get(),
+            &self.folder.borrow(),
+        );
     }
 }
 
@@ -906,8 +1672,148 @@ impl Window {
     }
 }
 
+/// Shows where a new download goes.
+fn show_place(main: &AddWindow, lists: &Lists, category: Option<Id>, folder: &Path) {
+    let choices = category_choices(lists, category);
+    if let Some(chosen) = choices.iter().find(|one| one.chosen) {
+        main.set_category(chosen.title.clone());
+    }
+    main.set_categories(model(choices));
+    main.set_folder(view::short_path(folder, PATH_LENGTH).into());
+}
+
+/// None, and then each category.
+fn category_choices(lists: &Lists, now: Option<Id>) -> Vec<Choice> {
+    let categories = lists.categories.iter();
+    let categories = categories.map(|one| choice(tr(&one.name), now == Some(one.id)));
+    let mut choices = vec![choice(tr("None"), false)];
+    choices.extend(categories);
+    if !choices.iter().any(|one| one.chosen) {
+        choices[0].chosen = true;
+    }
+    choices
+}
+
+fn choice(title: String, chosen: bool) -> Choice {
+    Choice {
+        title: title.into(),
+        chosen,
+    }
+}
+
+fn model<T: Clone + 'static>(list: Vec<T>) -> ModelRc<T> {
+    ModelRc::new(VecModel::from(list))
+}
+
+/// An index for Slint, where -1 stands for none.
+fn index_of(place: Option<usize>) -> i32 {
+    place
+        .and_then(|place| i32::try_from(place).ok())
+        .unwrap_or(-1)
+}
+
+fn limit_choices(now: Option<u64>) -> Vec<Choice> {
+    let one = |limit: &Option<u64>| choice(limit_text(*limit), *limit == now);
+    LIMITS.iter().map(one).collect()
+}
+
+/// The lines of a menu with their places, and the height of them all.
+#[allow(clippy::cast_precision_loss)]
+fn menu_entries(items: &[Item]) -> (Vec<Entry>, f32) {
+    let mut top = 0.0;
+    let entries = items.iter().map(|item| {
+        if item.apart {
+            top += MENU_LINE;
+        }
+        let entry = Entry {
+            title: item.title.as_str().into(),
+            chosen: item.chosen,
+            opens: matches!(item.deed, Deed::Turn(_)),
+            apart: item.apart,
+            top,
+        };
+        top += MENU_STEP;
+        entry
+    });
+    let entries = entries.collect();
+    (entries, top - 1.0)
+}
+
+fn limit_text(limit: Option<u64>) -> String {
+    match limit {
+        None => tr("No limit"),
+        Some(limit) if limit < 1 << 20 => fill("{} KB/s", &[&(limit >> 10).to_string()]),
+        Some(limit) => fill("{} MB/s", &[&(limit >> 20).to_string()]),
+    }
+}
+
+/// Shows the windows in the language that was chosen. Works only once there is
+/// one, or a tray icon.
+fn apply_language() {
+    let (code, _) = words::LANGUAGES[words::chosen()];
+    if let Err(error) = slint::select_bundled_translation(code) {
+        tracing::debug!("the language stays: {error}");
+    }
+}
+
+/// The licences next to the program, in a copy made for release.
+fn licences() -> Option<PathBuf> {
+    let program = std::env::current_exe().ok()?;
+    Some(program.with_file_name(LICENCES)).filter(|file| file.is_file())
+}
+
+/// Brings a window back if its place isn't on a screen any more.
+fn check_place(main: &MainWindow) {
+    let main = main.clone_strong();
+    let checking = slint::spawn_local(async move {
+        let Ok(made) = main.window().winit_window().await else {
+            return;
+        };
+        // Not every system tells where a window is.
+        let Ok(at) = made.outer_position() else {
+            return;
+        };
+        let width = made.outer_size().width.cast_signed();
+        let screens: Vec<_> = made
+            .available_monitors()
+            .map(|screen| (screen.position(), screen.size()))
+            .collect();
+        if screens.is_empty() || can_be_reached(at, width, &screens) {
+            return;
+        }
+        let first = made.primary_monitor().map(|screen| screen.position());
+        let start = first.unwrap_or(screens[0].0);
+        main.window()
+            .set_position(PhysicalPosition::new(start.x + 100, start.y + 100));
+    });
+    if let Err(error) = checking {
+        tracing::warn!("the window's place wasn't checked: {error}");
+    }
+}
+
+/// Whether enough of a window's title bar is on a screen to drag it.
+fn can_be_reached(
+    at: winit::dpi::PhysicalPosition<i32>,
+    width: i32,
+    screens: &[(
+        winit::dpi::PhysicalPosition<i32>,
+        winit::dpi::PhysicalSize<u32>,
+    )],
+) -> bool {
+    const ENOUGH: i32 = 60;
+    screens.iter().any(|(start, size)| {
+        let right = start.x + size.width.cast_signed();
+        let bottom = start.y + size.height.cast_signed();
+        // A maximized window or a shadow can begin a little outside.
+        at.x + width >= start.x + ENOUGH
+            && at.x <= right - ENOUGH
+            && at.y >= start.y - 10
+            && at.y <= bottom - 20
+    })
+}
+
 fn size_text(size: Option<u64>) -> String {
-    size.map_or_else(|| "Size not known".into(), view::bytes)
+    size.map_or_else(|| tr("Size not known"), view::bytes)
 }
 
 /// Brings a window to the front.
@@ -933,7 +1839,7 @@ fn discard(window: impl ComponentHandle + 'static) {
 }
 
 /// Changes only the rows that are different, so only those are drawn again.
-fn update(model: &VecModel<Row>, rows: Vec<Row>) {
+fn update_rows(model: &VecModel<Row>, rows: Vec<Row>) {
     let same = model.row_count() == rows.len()
         && model.iter().zip(&rows).all(|(old, new)| old.id == new.id);
     if !same {
@@ -944,5 +1850,34 @@ fn update(model: &VecModel<Row>, rows: Vec<Row>) {
         if model.row_data(index).as_ref() != Some(&row) {
             model.set_row_data(index, row);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use winit::dpi::{PhysicalPosition, PhysicalSize};
+
+    use super::*;
+
+    #[test]
+    fn a_window_outside_every_screen_is_found() {
+        let screens = [
+            (PhysicalPosition::new(0, 0), PhysicalSize::new(1920, 1080)),
+            (
+                PhysicalPosition::new(-1280, 0),
+                PhysicalSize::new(1280, 720),
+            ),
+        ];
+        let reached = |x, y| can_be_reached(PhysicalPosition::new(x, y), 300, &screens);
+        assert!(reached(100, 100) && reached(-8, -8) && reached(-1200, 600));
+        // Below the smaller screen, above both, and on one that is gone.
+        assert!(!reached(-1200, 900) && !reached(100, -200) && !reached(2500, 100));
+        assert!(!reached(1900, 100), "too little of it shows");
+    }
+
+    #[test]
+    fn limits_have_short_names() {
+        let names: Vec<String> = LIMITS.into_iter().map(limit_text).collect();
+        assert_eq!(names[..4], ["No limit", "256 KB/s", "512 KB/s", "1 MB/s"]);
     }
 }

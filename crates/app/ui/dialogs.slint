@@ -3,7 +3,8 @@
 // The small windows that open on top of the main one.
 
 import { Appearance, Theme, Tone } from "theme.slint";
-import { Button, Check, Field, FolderBox, Icons, Segmented, TitleButton } from "controls.slint";
+import { Choice, Update } from "types.slint";
+import { Button, Check, Field, FolderBox, Icons, Names, Picker, Segmented, Stepper, TitleButton } from "controls.slint";
 
 // As large as its content, with a title line that moves it.
 component SmallWindow inherits Window {
@@ -51,7 +52,7 @@ component SmallWindow inherits Window {
 
                     TitleButton {
                         icon: Icons.close;
-                        label: "Close";
+                        label: @tr("Close");
                         danger: true;
                         clicked => {
                             root.close();
@@ -81,7 +82,7 @@ component Line inherits HorizontalLayout {
     spacing: 8px;
     Text {
         horizontal-stretch: 0;
-        width: 40px;
+        width: 58px;
         height: Theme.control-height;
         text: root.label;
         color: Theme.muted;
@@ -103,6 +104,9 @@ export component AddWindow inherits SmallWindow {
     in property <string> note;
     in property <bool> failed;
     in property <string> folder;
+    // None, and each category.
+    in property <[Choice]> categories;
+    in property <string> category;
     in property <bool> ready;
     in-out property <bool> stop-asking;
 
@@ -111,9 +115,12 @@ export component AddWindow inherits SmallWindow {
 
     callback link-edited;
     callback download;
+    // Lets it wait for its turn.
+    callback queue;
     callback pick-folder;
+    callback set-category(int);
 
-    title: root.from-browser ? "New download" : "Add download";
+    title: root.from-browser ? @tr("New download") : @tr("Add download");
     forward-focus: field;
     accepted => {
         root.try-download();
@@ -130,11 +137,11 @@ export component AddWindow inherits SmallWindow {
     }
 
     Line {
-        label: "Link";
+        label: @tr("Link");
         field := Field {
             horizontal-stretch: 1;
             text <=> root.link;
-            placeholder: "Paste a link";
+            placeholder: @tr("Paste a link");
             read-only: root.from-browser;
             edited => {
                 root.link-edited();
@@ -149,7 +156,7 @@ export component AddWindow inherits SmallWindow {
     }
 
     Line {
-        label: "File";
+        label: @tr("File");
         // Always as high, so nothing moves when the answer arrives.
         Rectangle {
             horizontal-stretch: 1;
@@ -183,7 +190,21 @@ export component AddWindow inherits SmallWindow {
     }
 
     Line {
-        label: "Folder";
+        label: @tr("Category");
+        Picker {
+            horizontal-stretch: 1;
+            label: @tr("Category");
+            text: root.category;
+            choices: root.categories;
+            window-height: root.height;
+            selected(index) => {
+                root.set-category(index);
+            }
+        }
+    }
+
+    Line {
+        label: @tr("Folder");
         FolderBox {
             horizontal-stretch: 1;
             path: root.folder;
@@ -197,7 +218,7 @@ export component AddWindow inherits SmallWindow {
         spacing: 6px;
         Check {
             horizontal-stretch: 1;
-            text: "Don't ask next time";
+            text: @tr("Don't ask next time");
             checked: root.stop-asking;
             toggled(on) => {
                 root.stop-asking = on;
@@ -205,14 +226,23 @@ export component AddWindow inherits SmallWindow {
         }
 
         Button {
-            text: "Cancel";
+            text: @tr("Cancel");
             clicked => {
                 root.close();
             }
         }
 
+        // What comes from a browser downloads already.
+        if !root.from-browser: Button {
+            text: @tr("Queue");
+            enabled: root.ready;
+            clicked => {
+                root.queue();
+            }
+        }
+
         Button {
-            text: "Download";
+            text: @tr("Download");
             primary: true;
             enabled: root.ready;
             clicked => {
@@ -222,79 +252,536 @@ export component AddWindow inherits SmallWindow {
     }
 }
 
+// A name on the left, and a control on the right.
+component Setting inherits HorizontalLayout {
+    in property <string> label;
+    spacing: 8px;
+    height: Theme.control-height;
+    Text {
+        horizontal-stretch: 1;
+        text: root.label;
+        color: Theme.text;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    @children
+}
+
+component Hint inherits Text {
+    color: Theme.muted;
+    font-size: Theme.font-small;
+    wrap: word-wrap;
+}
+
 export component SettingsWindow inherits SmallWindow {
     in-out property <Appearance> appearance <=> Theme.appearance;
+    in-out property <int> tab;
+    // What went wrong last.
+    in-out property <string> problem;
+
     in property <string> folder;
+    // Each language under its own name.
+    in property <[string]> languages;
+    in property <int> language;
     in property <bool> start-without-asking;
     in property <bool> autostart-supported;
     in property <bool> autostart;
+
+    in property <int> at-once;
+    in property <int> connections;
+    in property <[Choice]> limits;
+    in property <string> limit;
+
+    // What is in the fields counts once it is saved.
+    in property <[Choice]> categories;
+    in property <bool> new-category;
+    in-out property <string> category-name;
+    in-out property <string> category-types;
+    in property <string> category-folder;
+    in property <bool> category-has-folder;
+    in-out property <bool> category-changed;
+
+    in-out property <string> left-types;
+    in-out property <bool> left-types-changed;
+    in property <[Choice]> sites;
+    in property <bool> new-site;
+    in-out property <string> site;
+    in-out property <int> site-connections;
+    in-out property <bool> site-left;
+    in-out property <bool> site-changed;
+
+    in property <string> version;
+    in property <Update> update;
+    in property <string> newer;
+    // 0 to 1.
+    in property <float> loaded;
+    // Whether Oxihaul can replace itself.
+    in property <bool> can-update;
+    in property <bool> has-licences;
+
     out property <length> wanted-width: root.full-width;
     out property <length> wanted-height: root.full-height;
 
     callback pick-folder;
+    callback set-language(int);
     callback set-start-without-asking(bool);
     callback set-autostart(bool);
     callback set-appearance(Appearance);
+    callback set-at-once(int);
+    callback set-connections(int);
+    callback set-limit(int);
+    callback choose-category(int);
+    callback add-category;
+    callback save-category;
+    callback remove-category;
+    callback pick-category-folder;
+    callback clear-category-folder;
+    callback save-left-types;
+    callback choose-site(int);
+    callback add-site;
+    callback save-site;
+    callback remove-site;
+    callback check-update;
+    callback install-update;
+    callback open-news;
+    callback open-licences;
 
-    title: "Settings";
-    accepted => {
-        root.close();
+    title: @tr("Settings");
+
+    HorizontalLayout {
+        alignment: center;
+        Segmented {
+            options: [@tr("General"), @tr("Connections"), @tr("Categories"), @tr("Sites"), @tr("About")];
+            current: root.tab;
+            selected(index) => {
+                root.problem = "";
+                root.tab = index;
+            }
+        }
     }
 
-    VerticalLayout {
-        spacing: 4px;
-        Text {
-            text: "Save new downloads in";
-            color: Theme.muted;
+    // As high as the largest page, so the window keeps its size.
+    Rectangle {
+        height: 172px;
+
+        if root.tab == 0: VerticalLayout {
+            alignment: start;
+            spacing: 6px;
+            VerticalLayout {
+                spacing: 4px;
+                Text {
+                    text: @tr("Save new downloads in");
+                    color: Theme.text;
+                }
+
+                FolderBox {
+                    path: root.folder;
+                    clicked => {
+                        root.pick-folder();
+                    }
+                }
+            }
+
+            Setting {
+                label: @tr("Language");
+                Segmented {
+                    options: root.languages;
+                    current: root.language;
+                    selected(index) => {
+                        root.set-language(index);
+                    }
+                }
+            }
+
+            Setting {
+                label: @tr("Theme");
+                Segmented {
+                    options: [@tr("System"), @tr("Light"), @tr("Dark")];
+                    current: root.appearance == Appearance.system ? 0 : root.appearance == Appearance.light ? 1 : 2;
+                    selected(index) => {
+                        root.set-appearance(index == 0 ? Appearance.system : index == 1 ? Appearance.light : Appearance.dark);
+                    }
+                }
+            }
+
+            VerticalLayout {
+                Check {
+                    text: @tr("Start downloads without asking");
+                    checked: root.start-without-asking;
+                    toggled(on) => {
+                        root.set-start-without-asking(on);
+                    }
+                }
+                if root.autostart-supported: Check {
+                    text: @tr("Start Oxihaul at login");
+                    checked: root.autostart;
+                    toggled(on) => {
+                        root.set-autostart(on);
+                    }
+                }
+            }
         }
 
-        FolderBox {
-            path: root.folder;
-            clicked => {
-                root.pick-folder();
+        if root.tab == 1: VerticalLayout {
+            alignment: start;
+            spacing: 6px;
+            Setting {
+                label: @tr("Downloads at once");
+                Stepper {
+                    width: 110px;
+                    label: @tr("Downloads at once");
+                    value: root.at-once;
+                    selected(value) => {
+                        root.set-at-once(value);
+                    }
+                }
+            }
+
+            Hint {
+                text: @tr("The rest of the queue waits. What you start yourself doesn't.");
+            }
+
+            Setting {
+                label: @tr("Connections for each file");
+                Stepper {
+                    width: 110px;
+                    label: @tr("Connections for each file");
+                    value: root.connections;
+                    most: 32;
+                    selected(value) => {
+                        root.set-connections(value);
+                    }
+                }
+            }
+
+            Hint {
+                text: @tr("More can be faster, but some sites refuse it. Counts for downloads that start from now on.");
+            }
+
+            Setting {
+                label: @tr("Speed limit");
+                Picker {
+                    width: 110px;
+                    label: @tr("Speed limit");
+                    text: root.limit;
+                    choices: root.limits;
+                    window-height: root.height;
+                    selected(index) => {
+                        root.set-limit(index);
+                    }
+                }
+            }
+        }
+
+        if root.tab == 2: HorizontalLayout {
+            spacing: 10px;
+            VerticalLayout {
+                width: 110px;
+                spacing: 6px;
+                Names {
+                    vertical-stretch: 1;
+                    names: root.categories;
+                    selected(index) => {
+                        root.choose-category(index);
+                    }
+                }
+
+                Button {
+                    text: @tr("New");
+                    clicked => {
+                        root.add-category();
+                    }
+                }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 6px;
+                Field {
+                    text <=> root.category-name;
+                    placeholder: @tr("Name");
+                    edited => {
+                        root.category-changed = true;
+                    }
+                    accepted => {
+                        root.save-category();
+                    }
+                    cancelled => {
+                        root.close();
+                    }
+                }
+
+                Field {
+                    text <=> root.category-types;
+                    placeholder: @tr("File types, such as mp4 mkv");
+                    edited => {
+                        root.category-changed = true;
+                    }
+                    accepted => {
+                        root.save-category();
+                    }
+                    cancelled => {
+                        root.close();
+                    }
+                }
+
+                FolderBox {
+                    path: root.category-has-folder ? root.category-folder : @tr("The usual folder");
+                    clicked => {
+                        root.pick-category-folder();
+                    }
+                }
+                if root.category-has-folder: HorizontalLayout {
+                    alignment: start;
+                    Button {
+                        text: @tr("Use the usual folder");
+                        clicked => {
+                            root.clear-category-folder();
+                        }
+                    }
+                }
+
+                Rectangle {
+                    vertical-stretch: 1;
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 6px;
+                    if !root.new-category: Button {
+                        text: @tr("Remove");
+                        clicked => {
+                            root.remove-category();
+                        }
+                    }
+                    Button {
+                        text: @tr("Save");
+                        primary: true;
+                        enabled: root.category-changed;
+                        clicked => {
+                            root.save-category();
+                        }
+                    }
+                }
+            }
+        }
+
+        if root.tab == 3: VerticalLayout {
+            spacing: 6px;
+            HorizontalLayout {
+                spacing: 6px;
+                Text {
+                    text: @tr("Leave to Firefox");
+                    color: Theme.text;
+                    vertical-alignment: center;
+                }
+
+                Field {
+                    horizontal-stretch: 1;
+                    text <=> root.left-types;
+                    placeholder: @tr("File types, such as pdf txt");
+                    edited => {
+                        root.left-types-changed = true;
+                    }
+                    accepted => {
+                        root.save-left-types();
+                    }
+                    cancelled => {
+                        root.close();
+                    }
+                }
+
+                Button {
+                    text: @tr("Save");
+                    primary: true;
+                    enabled: root.left-types-changed;
+                    clicked => {
+                        root.save-left-types();
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                vertical-stretch: 1;
+                spacing: 10px;
+                VerticalLayout {
+                    width: 130px;
+                    spacing: 6px;
+                    Names {
+                        vertical-stretch: 1;
+                        names: root.sites;
+                        selected(index) => {
+                            root.choose-site(index);
+                        }
+                    }
+
+                    Button {
+                        text: @tr("New");
+                        clicked => {
+                            root.add-site();
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 6px;
+                    Field {
+                        text <=> root.site;
+                        placeholder: @tr("Site, such as example.com");
+                        edited => {
+                            root.site-changed = true;
+                        }
+                        accepted => {
+                            root.save-site();
+                        }
+                        cancelled => {
+                            root.close();
+                        }
+                    }
+
+                    Setting {
+                        label: @tr("Connections");
+                        Stepper {
+                            width: 110px;
+                            label: @tr("Connections");
+                            value: root.site-connections;
+                            least: 0;
+                            most: 32;
+                            none: @tr("Usual");
+                            selected(value) => {
+                                root.site-connections = value;
+                                root.site-changed = true;
+                            }
+                        }
+                    }
+
+                    Check {
+                        text: @tr("Leave to Firefox");
+                        checked: root.site-left;
+                        toggled(on) => {
+                            root.site-left = on;
+                            root.site-changed = true;
+                        }
+                    }
+
+                    Rectangle {
+                        vertical-stretch: 1;
+                    }
+
+                    HorizontalLayout {
+                        alignment: end;
+                        spacing: 6px;
+                        if !root.new-site: Button {
+                            text: @tr("Remove");
+                            clicked => {
+                                root.remove-site();
+                            }
+                        }
+                        Button {
+                            text: @tr("Save");
+                            primary: true;
+                            enabled: root.site-changed;
+                            clicked => {
+                                root.save-site();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if root.tab == 4: VerticalLayout {
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 10px;
+                Image {
+                    width: 32px;
+                    height: 32px;
+                    source: @image-url("../assets/icon.png");
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    Text {
+                        text: @tr("Oxihaul {}", root.version);
+                        color: Theme.text;
+                        font-weight: Theme.weight-strong;
+                    }
+
+                    if root.update != Update.unknown: Hint {
+                        text: root.update == Update.checking ? @tr("Checking for updates…")
+                            : root.update == Update.newest ? @tr("You have the newest version.")
+                            : root.update == Update.none-yet ? @tr("No release is published yet.")
+                            : root.update == Update.available ? @tr("Oxihaul {} is available.", root.newer)
+                            : root.update == Update.loading ? @tr("Downloading Oxihaul {}: {}%", root.newer, Math.floor(root.loaded * 100))
+                            : root.update == Update.installing ? @tr("Installing. Oxihaul starts again by itself, and goes on with your downloads.")
+                            : @tr("The update didn't work.");
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                alignment: start;
+                spacing: 6px;
+                if root.update == Update.available && root.can-update: Button {
+                    text: @tr("Update now");
+                    primary: true;
+                    clicked => {
+                        root.install-update();
+                    }
+                }
+                if root.update == Update.available: Button {
+                    text: @tr("What's new");
+                    clicked => {
+                        root.open-news();
+                    }
+                }
+                if root.update != Update.available: Button {
+                    text: @tr("Check for updates");
+                    enabled: root.update != Update.checking && root.update != Update.loading && root.update != Update.installing;
+                    clicked => {
+                        root.check-update();
+                    }
+                }
+            }
+
+            Rectangle {
+                vertical-stretch: 1;
+            }
+
+            HorizontalLayout {
+                spacing: 6px;
+                Hint {
+                    horizontal-stretch: 1;
+                    text: "© 2026 ItsGaiJ · GPL-3.0-or-later";
+                    vertical-alignment: center;
+                }
+
+                if root.has-licences: Button {
+                    text: @tr("Licences");
+                    clicked => {
+                        root.open-licences();
+                    }
+                }
             }
         }
     }
 
     HorizontalLayout {
+        spacing: 8px;
         Text {
             horizontal-stretch: 1;
-            text: "Theme";
-            color: Theme.muted;
+            text: root.problem;
+            color: Theme.tone-color(Tone.bad);
             vertical-alignment: center;
+            overflow: elide;
         }
 
-        Segmented {
-            options: ["System", "Light", "Dark"];
-            current: root.appearance == Appearance.system ? 0 : root.appearance == Appearance.light ? 1 : 2;
-            selected(index) => {
-                root.set-appearance(index == 0 ? Appearance.system : index == 1 ? Appearance.light : Appearance.dark);
-            }
-        }
-    }
-
-    VerticalLayout {
-        Check {
-            text: "Start downloads without asking";
-            checked: root.start-without-asking;
-            toggled(on) => {
-                root.set-start-without-asking(on);
-            }
-        }
-        if root.autostart-supported: Check {
-            text: "Start Oxihaul at login";
-            checked: root.autostart;
-            toggled(on) => {
-                root.set-autostart(on);
-            }
-        }
-    }
-
-    HorizontalLayout {
-        alignment: end;
         Button {
-            text: "Done";
-            primary: true;
+            text: @tr("Done");
             clicked => {
                 root.close();
             }

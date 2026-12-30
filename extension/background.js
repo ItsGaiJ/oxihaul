@@ -135,6 +135,7 @@ async function handOver(response) {
     cookies: header(headers, "cookie"),
     user_agent: header(headers, "user-agent"),
     file_name: suggestedName(response),
+    disposition: header(response.responseHeaders, "content-disposition"),
     size: size(response.responseHeaders),
   };
   try {
