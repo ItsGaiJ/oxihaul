@@ -27,6 +27,9 @@ Firefox.
   where it was.
 - **Works with Firefox.** Click a download as usual and Oxihaul takes it. If it can't,
   Firefox downloads the file itself, so nothing gets lost.
+- **Video and audio.** Point at the button on a video in Firefox and choose a size and a
+  file type, or only the sound: as the site has it, or as an MP3. Copy-protected video
+  never works.
 - **A queue**, with as many downloads at once as you like, and a speed limit for all of
   them together.
 - **Categories** that sort files by type, each with its own folder.
@@ -71,6 +74,17 @@ Start Oxihaul once, so that Firefox can find it, then add the extension. The
 
 Hold **Alt** while clicking a link to leave that one download to Firefox.
 
+### Video
+
+The first time you point at the button on a video, Oxihaul offers to download two free
+programs that do the work: [yt-dlp](https://github.com/yt-dlp/yt-dlp) and
+[FFmpeg](https://ffmpeg.org), about 120 MB together. A third one,
+[Deno](https://deno.com), is optional and finds more formats on YouTube. Oxihaul gets them
+from their projects' releases on GitHub, and only runs them if their checksums match.
+
+Video sites change often. If one stops working, open **Settings**, then **Video**, and
+update yt-dlp there. Videos that need an account don't work.
+
 ## Using it
 
 Oxihaul lives in the notification area. Click its icon to open the window, and right-click
@@ -88,7 +102,8 @@ a download for everything you can do with it.
 ## Privacy
 
 Oxihaul has no telemetry. It connects only to the servers of your downloads, and to GitHub
-when you check for updates.
+when you check for updates or get the programs for video. When you point at the button on a
+video, yt-dlp asks its site for the formats, without your cookies.
 
 Firefox sends the cookies for a link along with it, because many sites need them. They are
 stored on your PC, sent only to that site, and deleted when the download finishes.
@@ -109,12 +124,14 @@ The programs are then in `target/release`: start `oxihaul`. To build the install
 | --- | --- |
 | `crates/engine` | Downloads, resuming, the queue and the database |
 | `crates/app` | The window and the tray icon, made with [Slint](https://slint.dev) |
+| `crates/media` | Video and audio: gets and runs yt-dlp and FFmpeg |
 | `crates/bridge` | The small program that Firefox talks to |
 | `crates/protocol` | The messages between these programs |
 | `crates/platform` | Everything that differs between systems |
 | `crates/cli` | A command line for testing |
 | `extension` | The Firefox extension |
 | `tests/server` | A test server that misbehaves on purpose |
+| `tests/stand-in` | Takes the place of yt-dlp in tests |
 
 ## Contributing
 
