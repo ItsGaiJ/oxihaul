@@ -80,6 +80,9 @@ browser.runtime.onMessage.addListener((message, sender) => {
   if (message.video) {
     return askAboutVideo(message.video, sender);
   }
+  if (message.inFrame) {
+    return tellAround(message.inFrame, sender);
+  }
   const until = Date.now() + RECENT;
   if (message.skip) {
     skipUntil = until;
@@ -305,13 +308,27 @@ async function offer(download) {
   }
 }
 
+/**
+ * Tells the page around a frame about the video in it, because a button outside
+ * the video has no room in the frame. Resolves to whether that page shows it.
+ */
+async function tellAround(video, sender) {
+  try {
+    // Only the script that finds this frame in its own page answers.
+    const message = { inFrame: { ...video, frame: sender.frameId } };
+    return (await browser.tabs.sendMessage(sender.tab.id, message)) === true;
+  } catch {
+    return false;
+  }
+}
+
 /** Passes a request from the menu of a video on, and gives back the answer. */
 async function askAboutVideo(message, sender) {
-  const page = ({ url, media_url }) => ({
+  const page = ({ url, media_url, framed }) => ({
     url,
     media_url,
     // Some players only work inside the page that they belong to.
-    referer: sender.frameId === 0 ? undefined : sender.tab?.url,
+    referer: sender.frameId === 0 && !framed ? undefined : sender.tab?.url,
   });
   let request;
   switch (message.type) {

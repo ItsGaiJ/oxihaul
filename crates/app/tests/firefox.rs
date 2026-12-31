@@ -689,9 +689,11 @@ async fn the_button_on_a_video_downloads_it() {
     let page = format!(
         "<title>Page</title>
          <meta http-equiv=Content-Security-Policy content=\"style-src 'nonce-a'\">
-         <style nonce=a>body {{ margin: 0; background: #888 }}
-         video {{ display: block; width: 640px; height: 400px; background: #345 }}</style>
+         <style nonce=a>body {{ margin: 40px 0 0; background: #888 }}
+         video {{ display: block; width: 640px; height: 400px; background: #345 }}
+         #own {{ position: absolute; top: 40px; left: 580px; width: 60px; height: 40px }}</style>
          <video src='{media}'></video>
+         <button id=own>Own</button>
          <script>
          seen = [];
          for (const type of ['click', 'pointerdown', 'mousedown', 'keydown'])
@@ -699,16 +701,40 @@ async fn the_button_on_a_video_downloads_it() {
          </script>"
     );
     let page = server.add("/page", Behaviour::page(page));
+    // A player that fills its frame. The page around it has a menu above it.
+    let player = format!(
+        "<style>body {{ margin: 0 }} video {{ width: 100%; height: 100vh; display: block }}</style>
+         <video src='{media}'></video>"
+    );
+    let player = server.add("/player", Behaviour::page(player));
+    let around = format!(
+        "<title>Around</title>
+         <style>body {{ margin: 0; background: #888 }}
+         a {{ display: block; height: 40px; margin-left: 500px; width: 140px; background: #fff }}
+         iframe {{ display: block; width: 640px; height: 400px; border: 0 }}</style>
+         <a href='#clicked'>Menu</a>
+         <iframe src='{player}'></iframe>"
+    );
+    // Another site, as such players are.
+    let around = server
+        .add("/around", Behaviour::page(around))
+        .replace("127.0.0.1", "localhost");
 
     let mut firefox = Firefox::start(&test);
     let extension = json!({"path": test.extension(), "temporary": true});
     firefox.ask("Addon:Install", extension);
     firefox.go(&page);
-    // The button is at the top right of the video, and the menu under it.
-    let button = (640 - 8 - 14, 8 + 14);
+    // The button is above the right end of the video, and the menu under it.
+    let button = (640 - 12, 40 - 2 - 12);
     firefox.point(300, 200, false);
     sleep(Duration::from_millis(300));
     firefox.picture("button");
+    // The player's own button still works.
+    firefox.point(610, 60, true);
+    wait("the player's button", || {
+        (firefox.run("return seen.includes('click')") == true).then_some(())
+    });
+    firefox.run("seen = []");
     let hosts = "return document.documentElement.lastElementChild.shadowRoot";
     assert_eq!(
         firefox.run(hosts),
@@ -727,7 +753,7 @@ async fn the_button_on_a_video_downloads_it() {
     firefox.run("document.documentElement.lastElementChild.click()");
     assert!(test.downloads().await.is_empty());
     // The first line under the title of the group.
-    firefox.point(560, 8 + 28 + 4 + 4 + 22 + 12, true);
+    firefox.point(560, 40 - 2 + 4 + 4 + 22 + 12, true);
     let made = test.dir.path().join("oxihaul").join("Clip.mp4");
     wait("the video", || made.exists().then_some(()));
     firefox.picture("started");
@@ -737,6 +763,20 @@ async fn the_button_on_a_video_downloads_it() {
     assert_eq!(test.downloads().await.len(), 1);
     let files = fs::read_dir(made.parent().unwrap()).unwrap();
     assert_eq!(files.count(), 1, "something else is left");
+
+    // Outside its frame too, and not on the menu above that.
+    firefox.go(&around);
+    firefox.point(300, 200, false);
+    sleep(Duration::from_millis(500));
+    firefox.picture("frame-button");
+    firefox.point(640 + 2 + 12, 40 + 12, false);
+    sleep(Duration::from_secs(2));
+    firefox.picture("frame-menu");
+    firefox.point(560, 40 + 24 + 4 + 4 + 22 + 12, true);
+    let second = made.with_file_name("Clip (1).mp4");
+    wait("the video in a frame", || second.exists().then_some(()));
+    let from = |one: &Download| one.page_url.as_deref() == Some(player.as_str());
+    assert!(test.downloads().await.iter().any(from), "another video");
     firefox.quit();
 }
 

@@ -13,7 +13,7 @@ Right-click a link, a picture, a video or a sound and choose **Oxihaul**, then *
 
 These always stay with Firefox: `blob:` and `data:` links, forms that use `POST`, and private windows, unless you allow the extension there in Firefox's own add-on settings.
 
-A small button appears on videos, except on copy-protected ones. Point at it to choose a format. It shows while a video is paused or the pointer moves over it, and never in full screen.
+A small button appears just outside videos, except copy-protected ones, so that it never covers the buttons of a player. Point at it to choose a format. It shows while a video is paused or the pointer moves over it, and never in full screen.
 
 Right-click a page, a link or selected text to look for files there. Oxihaul shows what it found in a window of its own. Only then does the extension read the page, and it sends the links to Oxihaul on your computer, with the page's cookies in case you download something from there.
 

@@ -25,7 +25,7 @@ Firefox.
   progress only once the data is safely on disk, and checks that the file on the server
   is still the same. If a link has expired, paste a new one and the download continues
   from where it was.
-- **Video and audio.** Point at the button on a video in Firefox and choose a size and a
+- **Video and audio.** Point at the button next to a video in Firefox and choose a size and a
   file type, or only the sound: as the site has it, or as an MP3. Copy-protected video
   never works.
 - **A link grabber.** Right-click a page in Firefox, or paste a link or a text, and
