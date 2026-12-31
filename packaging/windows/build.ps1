@@ -53,7 +53,7 @@ if ($LASTEXITCODE) { exit $LASTEXITCODE }
 Set-Content "$stage\portable.txt" 'This file makes Oxihaul keep its data in this folder.'
 Copy-Item "$PSScriptRoot\README.txt" $stage
 Compress-Archive $stage "$out\oxihaul-$Version-portable.zip"
-Compress-Archive ("manifest.json", "background.js", "links.js", "video.js", "_locales" | ForEach-Object { "$root\extension\$_" }) "$out\oxihaul-firefox-$extension.zip"
+Compress-Archive ("manifest.json", "background.js", "links.js", "scan.js", "video.js", "_locales" | ForEach-Object { "$root\extension\$_" }) "$out\oxihaul-firefox-$extension.zip"
 
 $sums = Get-ChildItem $out -File | Sort-Object Name | ForEach-Object {
     '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name

@@ -12,6 +12,11 @@ const LONG_PATIENCE = 130_000;
 /** How long a click counts, for what the page said about it. */
 const RECENT = 5_000;
 
+/** The same for handing over the links of a page, which can be many. */
+const SCAN_PATIENCE = 60_000;
+/** Longest part of a list of links, in bytes. Oxihaul takes twice as much. */
+const LONGEST_PART = 500_000;
+
 const PAGES = {
   urls: ["http://*/*", "https://*/*"],
   types: ["main_frame", "sub_frame"],
@@ -55,6 +60,38 @@ browser.runtime.onMessage.addListener((message, sender) => {
     named = { ...message, from: sender.url, until };
   }
   return undefined;
+});
+
+for (const [id, contexts] of [
+  ["scanPage", ["page", "frame", "image", "video", "audio"]],
+  ["scanLink", ["link"]],
+  ["scanSelection", ["selection"]],
+]) {
+  browser.menus.create({
+    id,
+    title: browser.i18n.getMessage(id),
+    contexts,
+    documentUrlPatterns: PAGES.urls,
+    ...(id === "scanLink" && { targetUrlPatterns: PAGES.urls }),
+  });
+}
+
+browser.menus.onClicked.addListener(async (info, tab) => {
+  try {
+    if (info.menuItemId === "scanLink") {
+      await scanLink(info, tab);
+    } else {
+      await scanPage(info, tab);
+    }
+  } catch (error) {
+    console.info(`A page wasn't scanned: ${error.message}`);
+    // Someone is waiting for a window that won't come.
+    browser.notifications.create({
+      type: "basic",
+      title: "Oxihaul",
+      message: browser.i18n.getMessage(error.text ?? "noAnswer"),
+    });
+  }
 });
 
 browser.tabs.onCreated.addListener((tab) => {
@@ -183,7 +220,7 @@ function size(headers) {
 
 /** Resolves once Oxihaul has the download, and fails in every other case. */
 async function offer(download) {
-  const answer = await talk(download, PATIENCE);
+  const answer = await talk([download], PATIENCE);
   if (answer.type !== "done") {
     throw new Error(answer.message ?? "Oxihaul is closing");
   }
@@ -212,15 +249,102 @@ async function askAboutVideo(message, sender) {
       return undefined;
   }
   try {
-    return await talk(request, LONG_PATIENCE);
+    return await talk([request], LONG_PATIENCE);
   } catch (error) {
     console.info(`No answer about a video: ${error.message}`);
     return undefined;
   }
 }
 
-/** Asks Oxihaul one thing. Fails if it doesn't answer in time. */
-async function talk(request, patience) {
+/** Sends every link on a page to Oxihaul, which opens a window with the files. */
+async function scanPage(info, tab) {
+  const selected = info.menuItemId === "scanSelection";
+  const where = {
+    ...(selected ? { frameId: info.frameId } : { allFrames: true }),
+    matchAboutBlank: true,
+  };
+  let frames;
+  try {
+    await browser.tabs.executeScript(tab.id, { ...where, file: "scan.js" });
+    frames = await browser.tabs.executeScript(tab.id, {
+      ...where,
+      code: `oxihaulScan(${selected})`,
+    });
+  } catch (error) {
+    // Firefox protects some pages from every extension.
+    error.text = "protectedPage";
+    throw error;
+  }
+  const links = frames.flat().filter(Boolean);
+  if (selected && info.selectionText) {
+    // The page can't tell what is selected in a text field.
+    links.push({ url: info.selectionText, place: "text" });
+  }
+  const scan = {
+    type: "scan_page",
+    id: crypto.randomUUID(),
+    title: (tab.title ?? "").slice(0, 300),
+    ...(await visitor(tab.url, tab)),
+  };
+  const parts = split(links);
+  const requests = parts.map((part, at) => ({
+    ...scan,
+    links: part,
+    last: at === parts.length - 1,
+  }));
+  await deliver(requests);
+}
+
+/** Lets Oxihaul look at the page or the file behind a link. */
+async function scanLink(info, tab) {
+  await deliver([
+    { type: "scan_link", page_url: tab.url, ...(await visitor(info.linkUrl, tab)) },
+  ]);
+}
+
+/** A link and what Firefox would tell its site. No other site gets the cookies. */
+async function visitor(url, tab) {
+  const cookies = await browser.cookies.getAll({
+    url,
+    storeId: tab.cookieStoreId,
+    firstPartyDomain: null,
+  });
+  return {
+    url,
+    user_agent: navigator.userAgent,
+    cookies: cookies.map(({ name, value }) => `${name}=${value}`).join("; ") || undefined,
+  };
+}
+
+/** Cuts a list into parts that are short enough for one message. */
+function split(links) {
+  const encoder = new TextEncoder();
+  const parts = [[]];
+  let size = 0;
+  for (const link of links) {
+    const length = encoder.encode(JSON.stringify(link)).length + 1;
+    if (size + length > LONGEST_PART) {
+      parts.push([]);
+      size = 0;
+    }
+    parts.at(-1).push(link);
+    size += length;
+  }
+  return parts;
+}
+
+async function deliver(requests) {
+  const answer = await talk(requests, SCAN_PATIENCE);
+  if (answer.type !== "done") {
+    throw new Error(answer.message ?? "Oxihaul is closing");
+  }
+}
+
+/**
+ * Asks Oxihaul several things, one after the other, and gives back the last answer.
+ * Fails if it doesn't answer in time.
+ */
+async function talk(requests, patience) {
   const port = browser.runtime.connectNative(BRIDGE);
   let timer;
   const stopped = new Promise((_, reject) => {
@@ -245,7 +369,14 @@ async function talk(request, patience) {
     if (hello.type !== "hello" || hello.version !== VERSION) {
       throw new Error(hello.message ?? "this version of Oxihaul doesn't fit");
     }
-    return await ask(request);
+    let answer;
+    for (const request of requests) {
+      answer = await ask(request);
+      if (answer.type === "failed" || answer.type === "quitting") {
+        break;
+      }
+    }
+    return answer;
   } finally {
     clearTimeout(timer);
     // Tells Oxihaul to forget a download, if it is still working on it.

@@ -1,6 +1,10 @@
 // Tells the background script what only the page knows about a clicked link.
 "use strict";
 
+// A scan also finds what the page loaded by itself. Firefox remembers only the first
+// 250 files otherwise.
+performance.setResourceTimingBufferSize(3000);
+
 addEventListener(
   "click",
   (event) => {

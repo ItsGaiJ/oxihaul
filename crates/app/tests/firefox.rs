@@ -13,6 +13,8 @@ use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use oxihaul_engine::{Config, Download, Engine, Settings, State};
 use oxihaul_media::Helper;
 use oxihaul_protocol::{Answer, EXTENSION, Request, read, write};
@@ -67,6 +69,8 @@ impl Firefox {
             .arg(&profile)
             .env("OXIHAUL_DATA_DIR", test.data_dir())
             .env("OXIHAUL_NO_NOTIFICATIONS", "true")
+            // For the menu, which isn't part of a page.
+            .env("MOZ_REMOTE_ALLOW_SYSTEM_ACCESS", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -166,6 +170,32 @@ impl Firefox {
         }
         let mouse = json!({"type": "pointer", "id": "mouse", "actions": steps});
         self.ask("WebDriver:PerformActions", json!({"actions": [mouse]}));
+    }
+
+    /// Opens the menu of an element with the right button, and chooses a line.
+    fn choose(&mut self, id: &str, line: &str) {
+        let element = self.find(id);
+        let mouse = json!({"type": "pointer", "id": "mouse", "actions": [
+            {"type": "pointerMove", "x": 0, "y": 0, "origin": element},
+            {"type": "pointerDown", "button": 2},
+            {"type": "pointerUp", "button": 2},
+        ]});
+        self.ask("WebDriver:PerformActions", json!({"actions": [mouse]}));
+        self.ask("Marionette:SetContext", json!({"value": "chrome"}));
+        let script = format!(
+            "const menu = document.getElementById('contentAreaContextMenu');
+             if (menu.state != 'open') return false;
+             const line = menu.querySelector('[id$=\"-menuitem-_{line}\"]');
+             if (!line || line.hidden) return [...menu.children].filter(
+               one => !one.hidden).map(one => one.id).join(' ');
+             menu.activateItem(line);
+             return true;"
+        );
+        wait("the menu", || match self.run(&script) {
+            Value::Bool(done) => done.then_some(()),
+            other => panic!("{line} isn't in the menu: {other}"),
+        });
+        self.ask("Marionette:SetContext", json!({"value": "content"}));
     }
 
     /// Saves what the page looks like, if someone wants to see it.
@@ -663,5 +693,166 @@ async fn a_download_from_a_real_site() {
     if let Ok(copy) = env::var("OXIHAUL_TEST_COPY") {
         fs::copy(done.path().unwrap(), copy).unwrap();
     }
+    firefox.quit();
+}
+
+/// The pages that `crates/grabber/tests/pages/README.md` is about.
+const PAGES: [(&str, &str); 5] = [
+    (
+        include_str!("../../grabber/tests/pages/1-listing.html"),
+        include_str!("../../grabber/tests/pages/1-listing.txt"),
+    ),
+    (
+        include_str!("../../grabber/tests/pages/2-gallery.html"),
+        include_str!("../../grabber/tests/pages/2-gallery.txt"),
+    ),
+    (
+        include_str!("../../grabber/tests/pages/3-scripts.html"),
+        include_str!("../../grabber/tests/pages/3-scripts.txt"),
+    ),
+    (
+        include_str!("../../grabber/tests/pages/4-forum.html"),
+        include_str!("../../grabber/tests/pages/4-forum.txt"),
+    ),
+    (
+        include_str!("../../grabber/tests/pages/5-assets.html"),
+        include_str!("../../grabber/tests/pages/5-assets.txt"),
+    ),
+];
+
+/// Chooses the lines in the menu of the page, and looks at what Oxihaul then asks
+/// the servers about. Firefox itself never sends `HEAD`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Firefox"]
+async fn the_menu_finds_the_files_of_a_page() {
+    let test = Setup::new().await;
+    let elsewhere = TestServer::start().await;
+    let here = |text: &str| {
+        // This one needs a name that starts with `www.`.
+        let text = text.replace("www.other.test", "www.example.invalid");
+        let text = text.replace("http://site.test", &test.server.url(""));
+        let text = text.replace("http://other.test", &elsewhere.url(""));
+        let address = |server: &TestServer| server.url("")["http://".len()..].to_owned();
+        let text = text.replace("other.test", &address(&elsewhere));
+        text.replace("site.test", &address(&test.server))
+    };
+    let again = |text: &str| {
+        let link = String::from_utf8(BASE64.decode(text).unwrap()).unwrap();
+        BASE64.encode(here(&link))
+    };
+    // The server's name for a file is its address without the question.
+    let place = |link: &str| {
+        let link = link.split('?').next().unwrap().to_owned();
+        let own = test.server.url("");
+        match link.strip_prefix(&own) {
+            Some(path) => (&test.server, path.to_owned()),
+            None => (&elsewhere, link[elsewhere.url("").len()..].to_owned()),
+        }
+    };
+    let asked = |link: &str| {
+        let (server, path) = place(link);
+        let requests = server.stats(&path).requests;
+        let ours = requests.into_iter().filter(|one| one.method == "HEAD");
+        ours.collect::<Vec<_>>()
+    };
+    let offer = |link: &str| {
+        let (server, path) = place(link);
+        server.add(&path, Behaviour::new(10_000));
+    };
+
+    let mut firefox = Firefox::start(&test);
+    let extension = json!({"path": test.extension(), "temporary": true});
+    firefox.ask("Addon:Install", extension);
+    for (number, (html, list)) in PAGES.into_iter().enumerate() {
+        let mut html = html.to_owned();
+        for text in [
+            "aHR0cDovL290aGVyLnRlc3QvZi9zb25nLmZsYWM=",
+            "aHR0cDovL3NpdGUudGVzdC9mL3NlY3JldC50YXI=",
+        ] {
+            html = html.replace(text, &again(text));
+        }
+        // What only a live page has: a link that a script makes, and a file that
+        // it loads without showing it.
+        // The names differ, or Firefox would take the file from its cache.
+        let (made, loaded) = (
+            format!("/live/made{number}.zip"),
+            format!("/live/loaded{number}.mp4"),
+        );
+        let live = format!(
+            "<h2 id=menu>Here</h2><script>
+               const made = document.createElement('a');
+               made.href = '{made}';
+               document.body.append(made);
+               fetch('{loaded}');
+               </script>"
+        );
+        let html = here(&html) + &live;
+        let links: Vec<String> = list
+            .lines()
+            .filter(|line| !line.starts_with('#') && !line.contains("www."))
+            .map(|line| here(line.split_once(' ').unwrap().1))
+            .chain([&made, &loaded].map(|path| test.server.url(path)))
+            .collect();
+        for link in &links {
+            offer(link);
+        }
+        let page = Behaviour {
+            set_cookie: Some("session=5ecret; Path=/; HttpOnly".into()),
+            ..Behaviour::page(html)
+        };
+        let page = test.server.add(&format!("/dir/page{number}"), page);
+        firefox.go(&page);
+        wait("the page to load a file", || {
+            let stats = test.server.stats(&loaded);
+            (stats.bytes_sent > 0).then_some(())
+        });
+        sleep(Duration::from_millis(300));
+        let start = Instant::now();
+        firefox.choose("menu", "scanPage");
+        let mut left = links.clone();
+        while !left.is_empty() && start.elapsed() < PATIENCE {
+            left.retain(|link| asked(link).is_empty());
+            sleep(Duration::from_millis(20));
+        }
+        assert!(left.is_empty(), "page {}: {left:#?} not found", number + 1);
+        println!("page {}: {:?}", number + 1, start.elapsed());
+        for link in &links {
+            for request in asked(link) {
+                assert!(!request.headers.contains_key("cookie"), "{link}");
+            }
+        }
+    }
+
+    // Only what is selected.
+    for name in ["in", "out", "behind"] {
+        offer(&test.server.url(&format!("/{name}.zip")));
+    }
+    let page = "<p id=text>see <a href=/in.zip>this</a> file</p><a href=/out.zip>other</a>
+                <p><a id=link href=/files>Files</a></p>
+                <script>getSelection().selectAllChildren(text)</script>";
+    let page = test.server.add("/select", Behaviour::page(page));
+    let files = Behaviour {
+        needs_cookie: Some("session=5ecret".into()),
+        ..Behaviour::page("<a href=/behind.zip>a</a>")
+    };
+    test.server.add("/files", files);
+    firefox.go(&page);
+    firefox.choose("text", "scanSelection");
+    let link = |name: &str| test.server.url(name);
+    wait("the selected link", || {
+        (!asked(&link("/in.zip")).is_empty()).then_some(())
+    });
+    sleep(Duration::from_secs(1));
+    assert!(asked(&link("/out.zip")).is_empty(), "it wasn't selected");
+
+    // The page behind a link, with the cookies that a click would send.
+    firefox.run("getSelection().removeAllRanges()");
+    firefox.choose("link", "scanLink");
+    wait("the page behind the link", || {
+        (!asked(&link("/behind.zip")).is_empty()).then_some(())
+    });
+    let got = &test.server.stats("/files").requests[0].headers;
+    assert_eq!(got["referer"], page);
+    assert!(test.downloads().await.is_empty(), "nobody chose anything");
     firefox.quit();
 }

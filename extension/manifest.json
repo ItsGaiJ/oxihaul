@@ -13,7 +13,15 @@
       }
     }
   },
-  "permissions": ["<all_urls>", "nativeMessaging", "webRequest", "webRequestBlocking"],
+  "permissions": [
+    "<all_urls>",
+    "cookies",
+    "menus",
+    "nativeMessaging",
+    "notifications",
+    "webRequest",
+    "webRequestBlocking"
+  ],
   "background": {
     "scripts": ["background.js"]
   },

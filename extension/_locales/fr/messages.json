@@ -58,5 +58,17 @@
   },
   "noAnswer": {
     "message": "Oxihaul ne répond pas."
+  },
+  "scanPage": {
+    "message": "Trouver les fichiers de cette page"
+  },
+  "scanLink": {
+    "message": "Trouver les fichiers derrière ce lien"
+  },
+  "scanSelection": {
+    "message": "Trouver les fichiers de la sélection"
+  },
+  "protectedPage": {
+    "message": "Firefox n’autorise pas les extensions à lire cette page."
   }
 }

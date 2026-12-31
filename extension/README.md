@@ -6,6 +6,8 @@ These always stay with Firefox: `blob:` and `data:` links, forms that use `POST`
 
 A small button appears on videos, except on copy-protected ones. Point at it to choose a format. It shows while a video is paused or the pointer moves over it, and never in full screen.
 
+Right-click a page, a link or selected text to look for files there. Oxihaul shows what it found in a window of its own. Only then does the extension read the page, and it sends the links to Oxihaul on your computer, with the page's cookies in case you download something from there.
+
 Hold **Alt** while clicking a link to leave that one download to Firefox.
 
 ## Trying it during development
@@ -22,11 +24,15 @@ Firefox forgets a temporary add-on when it closes, so repeat steps 3 and 4 then.
 `crates/app/tests/firefox.rs` starts Firefox with an empty profile and its own registration, so it never touches yours:
 
     cargo build --workspace
-    cargo test -p oxihaul-app --test firefox -- --ignored downloads
+    cargo test -p oxihaul-app --test firefox -- --ignored downloads_go
 
 `the_button` tries the menu on videos, with a stand-in for yt-dlp:
 
     cargo test -p oxihaul-app --test firefox -- --ignored the_button
+
+`the_menu` looks for files on the five pages in `crates/grabber/tests/pages`:
+
+    cargo test -p oxihaul-app --test firefox -- --ignored the_menu
 
 The last test, `real_site`, downloads one file from the internet. Set `OXIHAUL_TEST_LINK` to its link and run it by itself.
 

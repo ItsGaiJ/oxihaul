@@ -32,11 +32,23 @@ fn every_text_is_translated() {
         }
     }
 
-    let code = fs::read_to_string(folder().join("video.js")).unwrap();
-    let used: BTreeSet<String> = code
-        .split("text(\"")
-        .skip(1)
-        .filter_map(|rest| Some(rest.split_once('"')?.0.to_owned()))
+    let quoted = |file: &str, start: &str| -> Vec<String> {
+        let code = fs::read_to_string(folder().join(file)).unwrap();
+        let texts = code.split(start).skip(1);
+        texts
+            .filter_map(|rest| Some(rest.split_once('"')?.0.to_owned()))
+            .collect()
+    };
+    let used: BTreeSet<String> = quoted("video.js", "text(\"")
+        .into_iter()
+        // The lines of the menu, and what a scan can end with.
+        .chain(
+            quoted("background.js", "  [\"")
+                .into_iter()
+                .filter(|name| name.starts_with("scan")),
+        )
+        .chain(quoted("background.js", "error.text ?? \""))
+        .chain(quoted("background.js", "error.text = \""))
         .chain(["description".to_owned()])
         .collect();
     assert_eq!(used, names(&english));
@@ -57,4 +69,7 @@ fn the_package_has_every_file() {
     for name in ["background.js", "links.js", "video.js"] {
         assert!(manifest.contains(name), "{name} isn't used");
     }
+    // This one only runs when someone asks for it.
+    let background = fs::read_to_string(folder().join("background.js")).unwrap();
+    assert!(background.contains("\"scan.js\"") && !manifest.contains("scan.js"));
 }
