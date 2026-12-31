@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "tests/server"]
+members = ["crates/*", "tests/server", "tests/stand-in"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,8 +12,10 @@ publish = false
 
 [workspace.dependencies]
 oxihaul-engine = { path = "crates/engine" }
+oxihaul-media = { path = "crates/media" }
 oxihaul-platform = { path = "crates/platform" }
 oxihaul-protocol = { path = "crates/protocol" }
+oxihaul-stand-in = { path = "tests/stand-in" }
 oxihaul-test-server = { path = "tests/server" }
 
 clap = { version = "4.6", features = ["derive", "env"] }
@@ -26,6 +28,8 @@ jiff = { version = "1.1", default-features = false, features = [
   "tzdb-bundle-platform",
   "tzdb-zoneinfo",
 ] }
+# Written in Rust, so no system needs a C library for it.
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz"] }
 percent-encoding = "2.3"
 # No HTTP/2 feature: segments need one connection each.
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "system-proxy"] }
@@ -45,11 +49,13 @@ slint = { version = "~1.19.1", default-features = false, features = [
   "unstable-winit-030",
 ] }
 slint-build = "~1.19.1"
+tar = { version = "0.4.47", default-features = false }
 tempfile = "3.27"
 thiserror = "2.0"
 tokio = "1.55"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

@@ -28,8 +28,8 @@ pub struct Behaviour {
     pub last_modified: Option<String>,
     pub content_disposition: Option<String>,
     pub content_type: Option<String>,
-    /// Send this text instead of made-up data. Its length must be `size`.
-    pub text: Option<String>,
+    /// Send this instead of made-up data. Its length must be `size`.
+    pub contents: Option<Arc<Vec<u8>>>,
     /// Answer with `403` unless the request has this `Cookie` header.
     pub needs_cookie: Option<String>,
     /// Sent as `Set-Cookie`.
@@ -60,6 +60,8 @@ pub struct Behaviour {
     pub hide_total: bool,
     /// Redirect to this link instead of answering.
     pub redirect: Option<String>,
+    /// Answer `405` to `HEAD`, as some servers do.
+    pub refuses_head: bool,
     /// Accept the request, then never answer.
     pub silent: bool,
 }
@@ -74,7 +76,7 @@ impl Behaviour {
             last_modified: Some("Tue, 01 Dec 2026 10:00:00 GMT".into()),
             content_disposition: None,
             content_type: None,
-            text: None,
+            contents: None,
             needs_cookie: None,
             set_cookie: None,
             drop_after: None,
@@ -90,27 +92,36 @@ impl Behaviour {
             hide_size: false,
             hide_total: false,
             redirect: None,
+            refuses_head: false,
             silent: false,
         }
     }
 
     /// A page to show in a browser.
     pub fn page(html: impl Into<String>) -> Self {
-        let html = html.into();
         Self {
             content_type: Some("text/html; charset=utf-8".into()),
             etag: None,
             last_modified: None,
-            text: Some(html.clone()),
-            ..Self::new(html.len() as u64)
+            ..Self::contents(html.into())
+        }
+    }
+
+    /// A file with these bytes.
+    pub fn contents(bytes: impl Into<Vec<u8>>) -> Self {
+        let bytes = bytes.into();
+        Self {
+            size: bytes.len() as u64,
+            contents: Some(Arc::new(bytes)),
+            ..Self::new(0)
         }
     }
 
     /// The file's bytes from `offset`.
     pub fn read(&self, offset: u64, length: usize) -> Vec<u8> {
-        if let Some(text) = &self.text {
+        if let Some(contents) = &self.contents {
             let start = offset as usize;
-            return text.as_bytes()[start..start + length].to_vec();
+            return contents[start..start + length].to_vec();
         }
         let first = offset / 8;
         let skip = (offset % 8) as usize;
@@ -322,7 +333,7 @@ struct Plan {
     end: u64,
 }
 
-fn plan(entry: &mut Entry, headers: &HashMap<String, String>) -> Plan {
+fn plan(entry: &mut Entry, method: &str, headers: &HashMap<String, String>) -> Plan {
     let file = &mut entry.behaviour;
     let empty = |status: u16, extra: String| Plan {
         status,
@@ -339,6 +350,9 @@ fn plan(entry: &mut Entry, headers: &HashMap<String, String>) -> Plan {
         *left -= 1;
     } else if let Some(status) = file.expired {
         return empty(status, String::new());
+    }
+    if file.refuses_head && method == "HEAD" {
+        return empty(405, String::new());
     }
     if let Some(target) = &file.redirect {
         return empty(302, format!("Location: {target}\r\n"));
@@ -427,7 +441,7 @@ fn accept<'a>(files: &'a Files, asked: &'a Asked) -> Option<(Plan, bool, Active<
     let entry = files_now.get_mut(path)?;
     entry.stats.active += 1;
     let silent = entry.behaviour.silent;
-    let plan = plan(entry, &asked.headers);
+    let plan = plan(entry, &asked.method, &asked.headers);
     if plan.behaviour.is_some() {
         entry.stats.most_active = entry.stats.most_active.max(entry.stats.active);
     }
@@ -459,6 +473,9 @@ async fn answer(stream: &mut TcpStream, files: &Files, asked: Asked) -> io::Resu
     let Some(file) = plan.behaviour else {
         return Ok(true);
     };
+    if asked.method == "HEAD" {
+        return Ok(true);
+    }
 
     let mut offset = plan.start;
     let mut next = Instant::now();
