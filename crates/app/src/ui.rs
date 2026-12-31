@@ -893,6 +893,7 @@ impl Ui {
             }
             let Question { id, category, .. } = question;
             self.send(Command::Accept(id, question.folder, category));
+            self.show_started(id);
         }
     }
 
@@ -1012,8 +1013,21 @@ impl Ui {
         if self.settings.borrow().start_without_asking != start {
             self.change_settings(|settings| settings.start_without_asking = start);
         }
+        // Before the question goes, or the system puts another program in front.
+        self.show_started(asking.id);
         discard(asking.main);
         self.ask_next();
+    }
+
+    /// Brings the main window to the front with a download that the browser gave.
+    /// The window is mostly closed, so a click there would seem to do nothing.
+    pub fn show_started(self: &Rc<Self>, id: Id) {
+        self.open_from_menu();
+        self.choose_new(i32::try_from(id).unwrap_or(i32::MAX));
+        // A question stays in front, because it waits for an answer.
+        if let Some(asking) = &*self.asking.borrow() {
+            focus(&asking.main);
+        }
     }
 
     /// Throws away the download that was asked about, unless it was in the list

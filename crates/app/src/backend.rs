@@ -450,12 +450,11 @@ impl Backend {
                     let Caught { running, link, .. } = caught;
                     let (folder, category) = (caught.folder, caught.category);
                     let now = running.progress().borrow().clone();
-                    let name = now.file_name.unwrap_or_default();
                     self.react(Event::Added(id));
                     let question = Question {
                         id,
                         link,
-                        name: name.clone(),
+                        name: now.file_name.unwrap_or_default(),
                         size: now.size,
                         folder,
                         category,
@@ -473,9 +472,7 @@ impl Backend {
                         self.asking.insert(id, None);
                         ui::run(move |ui| ui.ask(question));
                     } else {
-                        // The window is mostly closed, so a click would seem to
-                        // do nothing.
-                        self.notify("Download started".into(), name);
+                        ui::run(move |ui| ui.show_started(id));
                     }
                     self.react(Event::Started(running));
                 }
@@ -648,10 +645,8 @@ impl Backend {
                 ui::run(move |ui| ui.show_notice(&message));
             }
             Event::FromVideo(running) => {
-                // The window is mostly closed, as for other downloads from there.
-                let name = running.progress().borrow().file_name.clone();
-                let name = name.unwrap_or_else(|| tr("A download"));
-                self.notify("Download started".into(), name);
+                let id = running.id;
+                ui::run(move |ui| ui.show_started(id));
                 self.react(Event::Started(running));
             }
             Event::Started(running) => {

@@ -453,9 +453,6 @@ msgid "Programs"
 msgstr "Programmes"
 
 # Notifications
-msgid "Download started"
-msgstr "Téléchargement commencé"
-
 msgid "Download finished"
 msgstr "Téléchargement terminé"
 

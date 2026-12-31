@@ -5,12 +5,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::Mutex;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use oxihaul_engine::{Config, Engine, Problem, Settings, SiteRule, State};
 use oxihaul_media::{Fetch, Helper, Media};
-use oxihaul_platform::{PretendBrowser, Stream};
+use oxihaul_platform::{Error, PretendBrowser, Stream, visible_windows};
 use oxihaul_protocol::{
     Answer, BrowserDownload, FormatKind, Request, SiteChoice, VERSION, VideoPage, read, write,
 };
@@ -23,6 +24,7 @@ const PATIENCE: Duration = Duration::from_secs(60);
 struct Setup {
     server: TestServer,
     engine: Engine,
+    app: Mutex<Option<Child>>,
     /// Last, because the database must be closed before it can be deleted.
     dir: TempDir,
 }
@@ -41,6 +43,7 @@ impl Setup {
             dir,
             server: TestServer::start().await,
             engine,
+            app: Mutex::default(),
         }
     }
 
@@ -52,14 +55,14 @@ impl Setup {
     }
 
     fn start_app(&self) {
-        let mut app = Command::new(env!("CARGO_BIN_EXE_oxihaul"))
+        let app = Command::new(env!("CARGO_BIN_EXE_oxihaul"))
             .args(["--tray", "--no-notifications", "--data-dir"])
             .arg(self.data_dir())
             .stdin(Stdio::null())
             .spawn()
             .unwrap();
         // It ends when the test asks it to.
-        std::thread::spawn(move || app.wait());
+        *self.app.lock().unwrap() = Some(app);
         let give_up = Instant::now() + PATIENCE;
         while oxihaul_platform::connect(&self.data_dir()).is_err() {
             assert!(Instant::now() < give_up, "the app didn't start");
@@ -83,6 +86,21 @@ impl Setup {
 
     fn ask(&self, request: &Request) -> Answer {
         read(&mut self.send(request)).unwrap()
+    }
+
+    /// Waits until the app shows this many windows, where the system can tell.
+    fn wait_for_windows(&self, wanted: usize) {
+        let app = self.app.lock().unwrap();
+        let give_up = Instant::now() + PATIENCE;
+        loop {
+            match visible_windows(app.as_ref().unwrap()) {
+                Ok(count) if count == wanted => return,
+                Ok(count) => assert!(Instant::now() < give_up, "{count} windows"),
+                Err(Error::Unsupported(_)) => return,
+                Err(error) => panic!("{error}"),
+            }
+            sleep(Duration::from_millis(20));
+        }
     }
 
     async fn is_empty(&self) -> bool {
@@ -179,6 +197,7 @@ async fn takes_what_works_and_leaves_the_rest() {
     assert!(test.is_empty().await, "nothing is left of them");
     let files = fs::read_dir(test.file("")).map_or(0, Iterator::count);
     assert_eq!(files, 0);
+    test.wait_for_windows(0);
 
     // The page chooses the name, but not the folder.
     let file = Behaviour::new(3_000_000);
@@ -188,6 +207,8 @@ async fn takes_what_works_and_leaves_the_rest() {
         download.file_name = Some("../../a.bin".into());
     }
     assert_eq!(test.ask(&request), Answer::Done);
+    // The main window shows that it began.
+    test.wait_for_windows(1);
     test.wait_until_done().await;
     assert!(fs::read(test.file("a.bin")).unwrap() == file.read(0, 3_000_000));
     for request in test.server.stats("/a.bin").requests {
@@ -350,6 +371,8 @@ async fn a_download_goes_on_while_the_user_is_asked() {
         assert_eq!(test.ask(&download(link, None)), Answer::Done);
         assert!(start.elapsed() < Duration::from_secs(5), "waited for one");
     }
+    // Only the first question: the main window opens after an answer.
+    test.wait_for_windows(1);
     // Nobody answers, and the app quits: both files are still there.
     let give_up = Instant::now() + PATIENCE;
     while !(test.file("a.bin").exists() && test.file("b.bin").exists()) {
@@ -456,8 +479,11 @@ async fn a_video_is_chosen_from_a_list() {
     let answer = test.ask(&start("video-9999-mp4"));
     assert!(matches!(answer, Answer::Failed { .. }), "{answer:?}");
     assert!(test.is_empty().await);
+    test.wait_for_windows(0);
     assert_eq!(test.ask(&start("audio-m4a")), Answer::Done);
     test.wait_until_done().await;
+    // The main window shows that it began.
+    test.wait_for_windows(1);
     let sound = Behaviour::new(100_000).read(0, 100_000);
     assert!(fs::read(test.file("Clip.m4a")).unwrap() == sound);
     let download = test.engine.list().await.unwrap().remove(0);
