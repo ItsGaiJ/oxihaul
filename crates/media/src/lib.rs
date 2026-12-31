@@ -476,6 +476,8 @@ fn order_arguments(order: &Order) -> Vec<String> {
         format!("--format={}", recipe.formats),
         format!("--output={NAME}.%(ext)s"),
         "--no-mtime".into(),
+        // Otherwise the parts that didn't come would be missing from the video.
+        "--abort-on-unavailable-fragments".into(),
         "--quiet".into(),
         "--progress".into(),
         "--newline".into(),

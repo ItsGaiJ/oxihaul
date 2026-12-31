@@ -1511,6 +1511,19 @@ async fn a_video_can_fail() {
     test.engine.restart(id).await.unwrap();
     assert_done(&test.resume(id).await);
 
+    // Refused each time: it says so, and soon gives up.
+    test.server.change("/a", |file| file.expired = Some(403));
+    let refused = "The site refuses to give this video.";
+    let running = test.begin(new.clone()).await;
+    let says = |now: &Progress| !now.ended && now.message.as_deref() == Some(refused);
+    running.progress().wait_for(says).await.unwrap();
+    let before = test.server.stats("/a").requests.len();
+    let failed = running.ended().await;
+    assert_failed(&failed, Problem::Server);
+    assert_eq!(failed.message.as_deref(), Some(refused));
+    assert!(test.server.stats("/a").requests.len() - before <= 2);
+    test.server.change("/a", |file| file.expired = None);
+
     // The format is gone.
     let mut other = new.clone();
     other.media.as_mut().unwrap().formats = "x".into();

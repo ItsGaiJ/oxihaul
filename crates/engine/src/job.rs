@@ -345,6 +345,7 @@ impl Job {
                 return Err(Ended::failed(Problem::Network, message));
             };
             self.set_state(State::WaitingToRetry).await?;
+            self.show_reason(&message);
             tokio::select! {
                 ended = stopping.as_mut() => return Err(ended),
                 () = sleep(wait.unwrap_or_default().max(delay)) => {}
@@ -691,6 +692,9 @@ impl Job {
                 }
                 Exit::Stopped => continue,
             };
+            if workers.is_empty() {
+                self.show_reason(&message);
+            }
             let written = shared.lock().written();
             if !resumable {
                 // The server can only start from the beginning. Record that
@@ -861,9 +865,20 @@ impl Job {
                 .set_state(self.download.id, state, None)
                 .await?;
             self.download.state = state;
-            self.progress.send_modify(|progress| progress.state = state);
+            self.progress.send_modify(|progress| {
+                progress.state = state;
+                if matches!(state, State::Downloading | State::Finishing) {
+                    progress.message = None;
+                }
+            });
         }
         Ok(())
+    }
+
+    /// Says why it has to be tried again, until something arrives.
+    fn show_reason(&self, message: &str) {
+        self.progress
+            .send_modify(|progress| progress.message = Some(message.into()));
     }
 
     fn show(&self, shared: &Shared) {

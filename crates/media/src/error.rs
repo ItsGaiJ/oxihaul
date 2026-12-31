@@ -20,6 +20,9 @@ pub enum Error {
     NeedsAccount,
     #[error("The disk is full.")]
     DiskFull,
+    /// The site doesn't give it now. Its next answer may be another one.
+    #[error("The site refuses to give this video.")]
+    Refused,
     /// Trying again may help.
     #[error("{0}")]
     Temporary(String),
@@ -66,9 +69,16 @@ pub fn from_output(errors: &[String]) -> Error {
     ]) {
         return Error::NeedsAccount;
     }
-    let message = clean(last);
     if says(&[
         "http error 403",
+        "http error 404",
+        "http error 410",
+        "http error 451",
+    ]) {
+        return Error::Refused;
+    }
+    let message = clean(last);
+    if says(&[
         "http error 408",
         "http error 429",
         "http error 5",
@@ -83,6 +93,8 @@ pub fn from_output(errors: &[String]) -> Error {
         "bytes read",
         "eof occurred",
         "unable to download",
+        // A part of the video didn't come.
+        "unable to continue",
     ]) {
         return Error::Temporary(message);
     }
@@ -131,6 +143,14 @@ mod tests {
             read("unable to download video data: HTTP Error 503: Busy"),
             Error::Temporary("unable to download video data: HTTP Error 503: Busy".into())
         );
+        assert_eq!(
+            read("unable to download video data: HTTP Error 403: Forbidden"),
+            Error::Refused
+        );
+        assert!(matches!(
+            read("fragment 1 not found, unable to continue"),
+            Error::Temporary(_)
+        ));
         let long = "[a] b: Broken https://a.com/?token=1 page; please report this issue on x";
         assert_eq!(read(long), Error::Final("[a] b: Broken page".into()));
         assert!(matches!(from_output(&[]), Error::Final(_)));

@@ -21,6 +21,9 @@ use crate::{Problem, State, http, names};
 
 /// How often to look for a changed speed limit.
 const LOOK_EVERY: Duration = Duration::from_millis(500);
+/// How often a site may refuse a video in a row. Each time, yt-dlp asks the page
+/// for a new link.
+const MOST_REFUSALS: u32 = 3;
 /// Connections, unless someone asks for more. yt-dlp doesn't use fewer by itself
 /// when a site refuses them.
 const MOST_FOR_MEDIA: u32 = 8;
@@ -119,6 +122,7 @@ impl Job {
             failures: 0,
             written: 0,
         };
+        let mut refusals = 0;
         loop {
             self.set_state(State::Connecting).await?;
             let speed_limit = self.speed_limit();
@@ -133,16 +137,20 @@ impl Job {
             };
             let finishing = AtomicBool::new(false);
             let show = |step| {
-                self.progress.send_modify(|progress| match step {
-                    Step::Received { bytes, size } => {
-                        received.store(bytes, Relaxed);
-                        progress.state = State::Downloading;
-                        progress.received = bytes;
-                        progress.size = size.or(progress.size);
-                    }
-                    Step::Finishing => {
-                        finishing.store(true, Relaxed);
-                        progress.state = State::Finishing;
+                self.progress.send_modify(|progress| {
+                    // Why it had to be tried again.
+                    progress.message = None;
+                    match step {
+                        Step::Received { bytes, size } => {
+                            received.store(bytes, Relaxed);
+                            progress.state = State::Downloading;
+                            progress.received = bytes;
+                            progress.size = size.or(progress.size);
+                        }
+                        Step::Finishing => {
+                            finishing.store(true, Relaxed);
+                            progress.state = State::Finishing;
+                        }
                     }
                 });
             };
@@ -163,7 +171,17 @@ impl Job {
             };
             let message = match result {
                 Ok(file) => return Ok(file),
-                Err(MediaError::Temporary(message)) => message,
+                Err(MediaError::Temporary(message)) => {
+                    refusals = 0;
+                    message
+                }
+                Err(error @ MediaError::Refused) => {
+                    refusals += 1;
+                    if refusals == MOST_REFUSALS {
+                        return Err(Ended::failed(Problem::Server, error.to_string()));
+                    }
+                    error.to_string()
+                }
                 Err(MediaError::DiskFull) => {
                     return Err(Ended::Stopped(State::Paused, Some(disk_full())));
                 }
@@ -178,6 +196,7 @@ impl Job {
             self.set_state(State::WaitingToRetry).await?;
             self.progress
                 .send_modify(|progress| progress.state = State::WaitingToRetry);
+            self.show_reason(&message);
             tokio::select! {
                 ended = stopping.as_mut() => return Err(ended),
                 () = sleep(delay) => {}
