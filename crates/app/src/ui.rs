@@ -59,6 +59,8 @@ const VIDEO_TAB: i32 = 4;
 
 /// How long a link must stay the same before its server is asked.
 const TYPING: Duration = Duration::from_millis(400);
+/// How often to look whether a folder has more room now.
+const ROOM: Duration = Duration::from_secs(2);
 /// How many characters of a folder fit in the small windows.
 const PATH_LENGTH: usize = 30;
 /// The same for the settings of a category.
@@ -106,6 +108,8 @@ pub struct Ui {
     asking: RefCell<Option<Asking>>,
     /// The next ones, so a page can't cover the screen with windows.
     questions: RefCell<VecDeque<Question>>,
+    /// Runs while one of these windows is open.
+    room_timer: Timer,
     /// The link grabber doesn't need the window either.
     grabbing: RefCell<Option<grab::Grabbing>>,
     /// Links that were copied, if the user wants them counted.
@@ -165,12 +169,12 @@ struct Adding {
     category: Cell<Option<Option<Id>>>,
     /// The link its server was asked about.
     asked: RefCell<String>,
+    size: Cell<Option<u64>>,
     /// Waits until the user stops typing.
     typing: Timer,
 }
 
-/// Whether the user wants a file from the browser, and where. It downloads in
-/// the meantime.
+/// Whether the user wants a file, and where.
 pub struct Question {
     pub id: Id,
     pub link: String,
@@ -179,6 +183,10 @@ pub struct Question {
     /// Where it is now.
     pub folder: PathBuf,
     pub category: Option<Id>,
+    /// Whether it downloads in the meantime. Otherwise there is no room for it.
+    pub begun: bool,
+    /// Whether it just came from the browser, and goes away without a yes.
+    pub new: bool,
 }
 
 /// The menu that is open.
@@ -211,6 +219,10 @@ struct Asking {
     category: Cell<Option<Id>>,
     /// Whether the user chose the folder, so it no longer follows the category.
     folder_chosen: Cell<bool>,
+    size: Option<u64>,
+    /// Where its file is already.
+    home: Option<PathBuf>,
+    new: bool,
 }
 
 struct Window {
@@ -245,6 +257,7 @@ pub fn start(
         menu_left: Cell::default(),
         menu_rest: Timer::default(),
         asking: RefCell::default(),
+        room_timer: Timer::default(),
         questions: RefCell::default(),
         grabbing: RefCell::default(),
         copied: RefCell::default(),
@@ -666,10 +679,12 @@ impl Ui {
                 folder: RefCell::default(),
                 category: Cell::default(),
                 asked: RefCell::default(),
+                size: Cell::default(),
                 typing: Timer::default(),
             };
             self.adding.replace(Some(adding));
             self.show_place();
+            self.watch_room();
         }
         if let Some(adding) = &*self.adding.borrow() {
             // Keep what the user typed, unless there is something better.
@@ -708,6 +723,47 @@ impl Ui {
                 choices[0].chosen = false;
                 adding.main.set_categories(model(choices));
             }
+        }
+        self.look_for_room();
+    }
+
+    /// Asks how much room there is where new downloads would go.
+    fn look_for_room(&self) {
+        if let Some(adding) = &*self.adding.borrow() {
+            self.send(Command::LookForRoom(self.place_of(adding).1, None));
+        }
+        if let Some(asking) = &*self.asking.borrow() {
+            let folder = asking.folder.borrow().clone();
+            self.send(Command::LookForRoom(folder, asking.home.clone()));
+        }
+    }
+
+    /// Asks again and again while someone may be making room.
+    fn watch_room(self: &Rc<Self>) {
+        let ui = Rc::downgrade(self);
+        self.room_timer.start(TimerMode::Repeated, ROOM, move || {
+            if let Some(ui) = ui.upgrade() {
+                if ui.adding.borrow().is_none() && ui.asking.borrow().is_none() {
+                    ui.room_timer.stop();
+                }
+                ui.look_for_room();
+            }
+        });
+    }
+
+    /// Shows how much room a folder has, if that's still where a file goes. On the
+    /// disk where it is already, it has its room.
+    pub fn show_room(&self, folder: &Path, free: Option<u64>, same_disk: bool) {
+        if let Some(adding) = &*self.adding.borrow()
+            && self.place_of(adding).1 == folder
+        {
+            show_room(&adding.main, free, adding.size.get());
+        }
+        if let Some(asking) = &*self.asking.borrow()
+            && *asking.folder.borrow() == folder
+        {
+            let size = asking.size.filter(|_| !same_disk);
+            show_room(&asking.main, free, size);
         }
     }
 
@@ -766,6 +822,7 @@ impl Ui {
             };
             match answer {
                 Ok(preview) => {
+                    adding.size.set(preview.size);
                     adding.main.set_size(size_text(preview.size).into());
                     adding.main.set_name(preview.file_name.into());
                 }
@@ -801,8 +858,18 @@ impl Ui {
         }
     }
 
-    /// Asks about a download from the browser, after the questions before it.
+    /// Asks about a download, after the questions before it.
     pub fn ask(self: &Rc<Self>, question: Question) {
+        if let Some(asking) = &*self.asking.borrow()
+            && asking.id == question.id
+        {
+            focus(&asking.main);
+            return;
+        }
+        let known = |other: &Question| other.id == question.id;
+        if self.questions.borrow().iter().any(known) {
+            return;
+        }
         self.questions.borrow_mut().push_back(question);
         self.ask_next();
     }
@@ -813,7 +880,7 @@ impl Ui {
                 return;
             };
             // The user may just have said not to ask again.
-            if !self.settings.borrow().start_without_asking {
+            if !question.begun || !self.settings.borrow().start_without_asking {
                 match self.open_question(&question) {
                     Ok(()) => return,
                     Err(error) => tracing::error!("a question can't be shown: {error}"),
@@ -832,6 +899,8 @@ impl Ui {
         main.set_name(question.name.as_str().into());
         main.set_size(size_text(question.size).into());
         main.set_ready(true);
+        main.set_no_room(!question.begun);
+        main.set_stop_asking(self.settings.borrow().start_without_asking);
         main.window().on_close_requested(self.action(|ui| {
             ui.refuse();
             CloseRequestResponse::HideWindow
@@ -846,6 +915,7 @@ impl Ui {
                 }
                 asking.show_place(&ui.lists.borrow());
             }
+            ui.look_for_room();
         }));
         main.on_pick_folder(self.action(|ui| {
             if let Some(asking) = &*ui.asking.borrow() {
@@ -857,6 +927,7 @@ impl Ui {
                         asking.folder_chosen.set(true);
                         asking.show_place(&ui.lists.borrow());
                     }
+                    ui.look_for_room();
                 });
             }
         }));
@@ -866,10 +937,15 @@ impl Ui {
             folder: RefCell::new(question.folder.clone()),
             category: Cell::new(question.category),
             folder_chosen: Cell::new(false),
+            size: question.size,
+            home: question.begun.then(|| question.folder.clone()),
+            new: question.new,
         };
         asking.show_place(&self.lists.borrow());
         let main = asking.main.clone_strong();
         self.asking.replace(Some(asking));
+        self.look_for_room();
+        self.watch_room();
         let id = question.id;
         self.show_in_middle(
             &main,
@@ -927,17 +1003,21 @@ impl Ui {
         };
         let (folder, category) = (asking.folder.take(), asking.category.get());
         self.send(Command::Accept(asking.id, folder, category));
-        if asking.main.get_stop_asking() {
-            self.change_settings(|settings| settings.start_without_asking = true);
+        let start = asking.main.get_stop_asking();
+        if self.settings.borrow().start_without_asking != start {
+            self.change_settings(|settings| settings.start_without_asking = start);
         }
         discard(asking.main);
         self.ask_next();
     }
 
-    /// Throws away the download that was asked about.
+    /// Throws away the download that was asked about, unless it was in the list
+    /// before.
     fn refuse(self: &Rc<Self>) {
         if let Some(asking) = self.asking.take() {
-            self.send(Command::DeleteFile(asking.id));
+            if asking.new {
+                self.send(Command::DeleteFile(asking.id));
+            }
             discard(asking.main);
             self.ask_next();
         }
@@ -2016,6 +2096,8 @@ impl SettingsOpen {
 impl Adding {
     /// Shows something in place of a file's name and size.
     fn show_note(&self, note: &str, failed: bool) {
+        self.size.set(None);
+        self.main.set_no_room(false);
         self.main.set_name(SharedString::new());
         self.main.set_note(note.into());
         self.main.set_failed(failed);
@@ -2063,6 +2145,21 @@ fn show_place(main: &AddWindow, lists: &Lists, category: Option<Id>, folder: &Pa
     }
     main.set_categories(model(choices));
     main.set_folder(view::short_path(folder, PATH_LENGTH).into());
+}
+
+/// Shows how much room there is, and whether that's too little.
+fn show_room(main: &AddWindow, free: Option<u64>, size: Option<u64>) {
+    let missing = size.zip(free).filter(|(size, free)| size > free);
+    let text = match (missing, free) {
+        (Some((size, free)), _) => fill(
+            "Only {} free, and this file needs {}.",
+            &[&view::bytes(free), &view::bytes(size)],
+        ),
+        (None, Some(free)) => fill("{} free", &[&view::bytes(free)]),
+        (None, None) => String::new(),
+    };
+    main.set_room(text.into());
+    main.set_no_room(missing.is_some());
 }
 
 /// None, and then each category.

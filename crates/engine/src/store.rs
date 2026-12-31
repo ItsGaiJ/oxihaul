@@ -538,6 +538,21 @@ impl Store {
         .await
     }
 
+    /// Changes the folder of a download that has no file yet. Its type no longer
+    /// decides that.
+    pub async fn set_folder(&self, id: Id, folder: PathBuf) -> Result<(), Error> {
+        let folder = folder.to_str().ok_or(Error::BadFolder)?.to_owned();
+        self.run(move |db| {
+            db.execute(
+                "UPDATE downloads SET folder = ?2, move_to = NULL,
+                 sort = CASE sort WHEN 2 THEN 1 ELSE sort END WHERE id = ?1",
+                params![id, folder],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Chooses where the file goes once it is finished.
     pub async fn set_move_to(&self, id: Id, folder: PathBuf) -> Result<(), Error> {
         let folder = folder.to_str().ok_or(Error::BadFolder)?.to_owned();
@@ -617,6 +632,20 @@ impl Store {
                 "UPDATE downloads SET file_name = NULL, part_name = NULL, size = NULL,
                  etag = NULL, last_modified = NULL, resumable = 0, state = 'queued',
                  problem = NULL, message = NULL, warning = NULL WHERE id = ?1",
+                [id],
+            )?;
+            change.commit()
+        })
+        .await
+    }
+
+    /// Forgets a file that couldn't be made, but not its name and size.
+    pub async fn forget_part(&self, id: Id) -> Result<(), Error> {
+        self.run(move |db| {
+            let change = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            change.execute("DELETE FROM segments WHERE download_id = ?1", [id])?;
+            change.execute(
+                "UPDATE downloads SET part_name = NULL, resumable = 0 WHERE id = ?1",
                 [id],
             )?;
             change.commit()

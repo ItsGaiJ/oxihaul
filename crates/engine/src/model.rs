@@ -342,6 +342,11 @@ impl Download {
         Some(self.folder.join(self.file_name.as_ref()?))
     }
 
+    /// Whether there is a file for it already.
+    pub fn has_begun(&self) -> bool {
+        self.part_name.is_some()
+    }
+
     /// The unfinished file. For a video, it's a folder with everything that is
     /// needed to make it.
     pub(crate) fn part_path(&self) -> Option<PathBuf> {

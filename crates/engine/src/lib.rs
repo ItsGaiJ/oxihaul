@@ -327,9 +327,16 @@ impl Engine {
 
     /// Chooses where the finished file goes. A running download isn't disturbed:
     /// its file moves at the end. If that fails, the file stays where it is, and
-    /// the download gets a warning.
+    /// the download gets a warning. One without a file begins there.
     pub async fn set_folder(&self, id: Id, folder: &Path) -> Result<(), Error> {
         let folder = std::path::absolute(folder)?;
+        self.0.store.get(id).await?;
+        if let Some(_lock) = Lock::try_take(&self.0.locks, id)? {
+            let download = self.0.store.get(id).await?;
+            if download.state != State::Done && !download.has_begun() {
+                return self.0.store.set_folder(id, folder).await;
+            }
+        }
         self.0.store.set_move_to(id, folder).await?;
         self.finish_move(id).await
     }

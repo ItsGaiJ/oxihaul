@@ -4,6 +4,7 @@ use std::env;
 use std::ffi::CString;
 use std::fs::{self, DirBuilder, File};
 use std::io;
+use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
@@ -14,7 +15,7 @@ use std::thread;
 use interprocess::local_socket::{ListenerOptions, Stream};
 use raw_window_handle::RawWindowHandle;
 
-use crate::{Error, Updater};
+use crate::{Error, Room, Updater};
 
 // Starting at login, notifications and Firefox arrive in stage 7.
 
@@ -259,6 +260,24 @@ pub fn write_all_at(file: &File, data: &[u8], offset: u64) -> io::Result<()> {
 
 pub fn disk_id(file: &File) -> io::Result<u64> {
     Ok(file.metadata()?.dev())
+}
+
+pub fn room(folder: &Path) -> io::Result<Room> {
+    let path = c_path(folder)?;
+    let mut disk = MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: the path is a valid C string and `disk` is valid for writing.
+    if unsafe { libc::statvfs(path.as_ptr(), disk.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: on success, the system has filled it in.
+    let disk = unsafe { disk.assume_init() };
+    // These numbers have other types on macOS than on Linux.
+    #[allow(clippy::unnecessary_cast)]
+    let (blocks, size) = (disk.f_bavail as u64, disk.f_frsize as u64);
+    Ok(Room {
+        free: blocks.saturating_mul(size),
+        disk: folder.metadata()?.dev(),
+    })
 }
 
 pub fn c_path(path: &Path) -> io::Result<CString> {

@@ -1021,6 +1021,34 @@ async fn a_finished_file_can_move() {
 }
 
 #[tokio::test]
+async fn a_file_without_room_begins_in_another_folder() {
+    let test = Setup::new().await;
+    // More than a test machine has, less than file systems allow.
+    let huge = Behaviour::new(8 << 40);
+    let (id, ended) = test.get("/a.bin", &huge).await;
+    assert_eq!(ended.state, State::Paused);
+    assert_eq!(ended.problem, Some(Problem::DiskFull));
+    assert_eq!(ended.file_name.as_deref(), Some("a.bin"));
+    assert_eq!(ended.size, Some(huge.size));
+    let download = test.engine.get(id).await.unwrap();
+    assert_eq!(download.file_name.as_deref(), Some("a.bin"));
+    assert_eq!(download.size, Some(huge.size));
+    assert!(!download.has_begun());
+    assert_eq!(fs::read_dir(&test.files).unwrap().count(), 0);
+
+    let folder = test.files.join("new");
+    test.engine.set_folder(id, &folder).await.unwrap();
+    assert_eq!(test.engine.get(id).await.unwrap().folder, folder);
+    // As if there were enough room.
+    let file = Behaviour::new(1000);
+    test.server.add("/a.bin", file.clone());
+    let ended = test.engine.start(id).await.unwrap().ended().await;
+    assert_eq!(ended.state, State::Done, "{ended:?}");
+    test.check("new/a.bin", &file);
+    assert_eq!(fs::read_dir(&test.files).unwrap().count(), 1);
+}
+
+#[tokio::test]
 async fn a_move_that_a_crash_stopped_is_finished_later() {
     let test = Setup::new().await;
     let file = Behaviour::new(1000);

@@ -104,6 +104,9 @@ export component AddWindow inherits SmallWindow {
     in property <string> note;
     in property <bool> failed;
     in property <string> folder;
+    // How much is free there, and whether that's too little for the file.
+    in property <string> room;
+    in property <bool> no-room;
     // None, and each category.
     in property <[Choice]> categories;
     in property <string> category;
@@ -131,7 +134,7 @@ export component AddWindow inherits SmallWindow {
     }
 
     function try-download() {
-        if root.ready {
+        if root.ready && !root.no-room {
             root.download();
         }
     }
@@ -205,11 +208,23 @@ export component AddWindow inherits SmallWindow {
 
     Line {
         label: @tr("Folder");
-        FolderBox {
+        VerticalLayout {
             horizontal-stretch: 1;
-            path: root.folder;
-            clicked => {
-                root.pick-folder();
+            spacing: 3px;
+            FolderBox {
+                path: root.folder;
+                clicked => {
+                    root.pick-folder();
+                }
+            }
+
+            // Always there, so nothing moves when the answer arrives.
+            Text {
+                height: 14px;
+                text: root.room;
+                color: root.no-room ? Theme.tone-color(Tone.bad) : Theme.muted;
+                font-size: Theme.font-small;
+                overflow: elide;
             }
         }
     }
@@ -235,7 +250,7 @@ export component AddWindow inherits SmallWindow {
         // What comes from a browser downloads already.
         if !root.from-browser: Button {
             text: @tr("Queue");
-            enabled: root.ready;
+            enabled: root.ready && !root.no-room;
             clicked => {
                 root.queue();
             }
@@ -244,7 +259,7 @@ export component AddWindow inherits SmallWindow {
         Button {
             text: @tr("Download");
             primary: true;
-            enabled: root.ready;
+            enabled: root.ready && !root.no-room;
             clicked => {
                 root.download();
             }

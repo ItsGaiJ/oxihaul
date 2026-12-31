@@ -7,9 +7,9 @@ use crate::unix;
 pub use crate::unix::{
     BorrowedClipboard, CAN_WATCH, CLEAR_WINDOWS, Group, Job, Watch, autostart, channel_path,
     check_owner, disk_id, installed, language, make_executable, notify, press_hotkey, private,
-    register_bridge, remove_notifications, repair_autostart, set_autostart, set_up_notifications,
-    start_detached, start_group, start_installer, stay_above, unregister_bridge, updater,
-    visible_windows, watch_clipboard, watch_hotkey, write_all_at,
+    register_bridge, remove_notifications, repair_autostart, room, set_autostart,
+    set_up_notifications, start_detached, start_group, start_installer, stay_above,
+    unregister_bridge, updater, visible_windows, watch_clipboard, watch_hotkey, write_all_at,
 };
 
 pub fn open_file(path: &Path) -> io::Result<()> {

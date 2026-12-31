@@ -22,6 +22,12 @@ msgstr "Tous"
 msgid "Other"
 msgstr "Autres"
 
+msgid "{} free"
+msgstr "{} libres"
+
+msgid "Only {} free, and this file needs {}."
+msgstr "Seulement {} libres, et ce fichier a besoin de {}."
+
 msgid "By file type"
 msgstr "Selon le type de fichier"
 

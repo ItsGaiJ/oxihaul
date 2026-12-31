@@ -87,6 +87,9 @@ pub enum Command {
     Accept(Id, PathBuf, Option<Id>),
     /// The browser went on without waiting for the answer.
     GiveBack(Id),
+    /// How much room there is in a folder, and whether a file in the second one
+    /// is on the same disk.
+    LookForRoom(PathBuf, Option<PathBuf>),
     Save(Settings),
     SaveCategory(Category),
     RemoveCategory(Id),
@@ -187,6 +190,8 @@ struct Caught {
     category: Option<Id>,
     /// Whether the user wants to be asked about it.
     ask: bool,
+    /// Whether its folder has room for it. If not, it hasn't begun.
+    room: bool,
 }
 
 /// A download that runs in this process.
@@ -451,21 +456,26 @@ impl Backend {
                     let now = running.progress().borrow().clone();
                     let name = now.file_name.unwrap_or_default();
                     self.react(Event::Added(id));
+                    let question = Question {
+                        id,
+                        link,
+                        name: name.clone(),
+                        size: now.size,
+                        folder,
+                        category,
+                        begun: caught.room,
+                        new: true,
+                    };
+                    if !caught.room {
+                        // The browser would only fill the same disk.
+                        ui::run(move |ui| ui.ask(question));
+                        return;
+                    }
                     if caught.ask {
                         // It goes on in the meantime: the browser has let go of
                         // it, and some links work only once.
                         self.asking.insert(id, None);
-                        let size = now.size;
-                        ui::run(move |ui| {
-                            ui.ask(Question {
-                                id,
-                                link,
-                                name,
-                                size,
-                                folder,
-                                category,
-                            });
-                        });
+                        ui::run(move |ui| ui.ask(question));
                     } else {
                         // The window is mostly closed, so a click would seem to
                         // do nothing.
@@ -483,14 +493,47 @@ impl Backend {
                     chosen.map_err(|error| sentence(&error))?;
                     let moved = engine.set_folder(id, &folder).await;
                     moved.map_err(|error| sentence(&error))?;
+                    let download = engine.get(id).await.map_err(|error| sentence(&error))?;
+                    if had_no_room(&download) {
+                        return start(&engine, id).await;
+                    }
                     Ok(Event::Changed)
+                });
+            }
+            Command::LookForRoom(folder, home) => {
+                // Not in line with other work, because a disk may have to wake up.
+                tokio::task::spawn_blocking(move || {
+                    let room = oxihaul_platform::room(&folder).ok();
+                    let home = home.and_then(|home| oxihaul_platform::room(&home).ok());
+                    let same = room
+                        .zip(home)
+                        .is_some_and(|(room, home)| room.disk == home.disk);
+                    let free = room.map(|room| room.free);
+                    ui::run(move |ui| ui.show_room(&folder, free, same));
                 });
             }
             Command::GiveBack(id) => {
                 self.caught.remove(&id);
                 self.remove(id, true);
             }
-            Command::Resume(id) => self.start(id),
+            Command::Resume(id) => self.spawn(async move {
+                let download = engine.get(id).await.map_err(|error| sentence(&error))?;
+                if had_no_room(&download) && !fits(&download).await {
+                    let question = Question {
+                        id,
+                        name: download.likely_name(),
+                        link: download.url,
+                        size: download.size,
+                        folder: download.folder,
+                        category: download.category,
+                        begun: false,
+                        new: false,
+                    };
+                    ui::run(move |ui| ui.ask(question));
+                    return Ok(Event::Changed);
+                }
+                start(&engine, id).await
+            }),
             Command::QueueFirst(id) => self.spawn(async move {
                 let queued = engine.queue_first(&[id]).await;
                 queued.map_err(|error| sentence(&error))?;
@@ -671,11 +714,6 @@ impl Backend {
         });
     }
 
-    fn start(&self, id: Id) {
-        let engine = self.engine.clone();
-        self.spawn(async move { start(&engine, id).await });
-    }
-
     fn remove(&self, id: Id, delete_file: bool) {
         let engine = self.engine.clone();
         self.spawn(async move {
@@ -825,6 +863,21 @@ async fn install(data_dir: &Path, version: Version) -> Result<(), String> {
         Ok(Err(error)) => Err(sentence(&error)),
         Err(_) => Err("Something went wrong.".into()),
     }
+}
+
+/// Whether a download stopped before it began, because its folder has no room.
+fn had_no_room(download: &Download) -> bool {
+    download.problem == Some(Problem::DiskFull) && !download.has_begun()
+}
+
+/// Whether a download has room in its folder now, as far as anyone knows.
+async fn fits(download: &Download) -> bool {
+    let (folder, size) = (download.folder.clone(), download.size);
+    let look = move || match (oxihaul_platform::room(&folder), size) {
+        (Ok(room), Some(size)) => size <= room.free,
+        _ => true,
+    };
+    tokio::task::spawn_blocking(look).await.unwrap_or(true)
 }
 
 async fn start(engine: &Engine, id: Id) -> Result<Event, String> {
@@ -1013,7 +1066,7 @@ async fn catch(engine: &Engine, download: BrowserDownload) -> Result<Caught, Str
     let id = engine.add(new).await.map_err(|error| sentence(&error))?;
     let problem = match engine.start(id).await {
         Ok(running) => match timeout(CATCHING, works(&running, download.size)).await {
-            Ok(Ok(())) => match engine.get(id).await {
+            Ok(Ok(room)) => match engine.get(id).await {
                 Ok(sorted) => {
                     return Ok(Caught {
                         running,
@@ -1021,6 +1074,7 @@ async fn catch(engine: &Engine, download: BrowserDownload) -> Result<Caught, Str
                         folder: sorted.folder,
                         category: sorted.category,
                         ask: !settings.start_without_asking,
+                        room,
                     });
                 }
                 Err(error) => sentence(&error),
@@ -1036,27 +1090,28 @@ async fn catch(engine: &Engine, download: BrowserDownload) -> Result<Caught, Str
     Err(problem)
 }
 
-/// Waits for the first data of a download.
-async fn works(running: &Running, size: Option<u64>) -> Result<(), String> {
+/// Waits for the first data of a download. Returns whether there is room for it.
+async fn works(running: &Running, size: Option<u64>) -> Result<bool, String> {
     let mut progress = running.progress();
     let now = progress
         .wait_for(|now| now.ended || !matches!(now.state, State::Queued | State::Connecting))
         .await
         .map_err(|_| "Something went wrong.")?;
-    match now.state {
-        State::Downloading | State::Finishing | State::Done => {}
+    let room = match now.state {
+        State::Downloading | State::Finishing | State::Done => true,
+        State::Paused if now.problem == Some(Problem::DiskFull) => false,
         // The browser already has a connection that works.
         State::WaitingToRetry => return Err("The server didn't answer well at once.".into()),
         _ => {
             let message = now.message.clone();
             return Err(message.unwrap_or_else(|| "Something went wrong.".into()));
         }
-    }
+    };
     // For example a page that asks to log in.
     if size.is_some() && now.size.is_some() && size != now.size {
         return Err("The server sent another file than to the browser.".into());
     }
-    Ok(())
+    Ok(room)
 }
 
 /// Opens something on the user's screen, which can take a moment.

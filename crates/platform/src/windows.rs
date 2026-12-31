@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::FileExt;
+use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -32,8 +32,8 @@ use windows_sys::Win32::Security::{
     GetTokenInformation, OWNER_SECURITY_INFORMATION, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, GetDiskFreeSpaceExW, GetFileInformationByHandle,
-    MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, GetDiskFreeSpaceExW,
+    GetFileInformationByHandle, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{FILE_SET_SPARSE_BUFFER, FSCTL_SET_SPARSE};
@@ -48,7 +48,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 pub use crate::desktop::{
     BorrowedClipboard, Watch, press_hotkey, visible_windows, watch_clipboard, watch_hotkey,
 };
-use crate::{Error, PORTABLE, Updater};
+use crate::{Error, PORTABLE, Room, Updater};
 
 pub const CAN_WATCH: bool = true;
 pub const CLEAR_WINDOWS: bool = true;
@@ -532,6 +532,18 @@ pub fn disk_id(file: &File) -> io::Result<u64> {
         return Err(io::Error::last_os_error());
     }
     Ok(info.dwVolumeSerialNumber.into())
+}
+
+pub fn room(folder: &Path) -> io::Result<Room> {
+    // Only so can a folder be opened, and without asking for any right.
+    let opened = File::options()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(folder)?;
+    Ok(Room {
+        free: free_space(folder)?,
+        disk: disk_id(&opened)?,
+    })
 }
 
 fn free_space(folder: &Path) -> io::Result<u64> {

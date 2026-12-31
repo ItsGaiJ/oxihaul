@@ -437,7 +437,9 @@ impl Job {
         {
             drop(file);
             let _ = crate::delete_if_there(&part);
-            self.inner.store.reset(self.download.id).await?;
+            // Keep what the server said, to ask for a folder with more room.
+            self.inner.store.forget_part(self.download.id).await?;
+            self.download.part_name = None;
             return Err(Ended::file(&error));
         }
         Ok(file)

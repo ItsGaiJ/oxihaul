@@ -8,7 +8,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use oxihaul_engine::{Config, Engine, Settings, SiteRule, State};
+use oxihaul_engine::{Config, Engine, Problem, Settings, SiteRule, State};
 use oxihaul_media::Helper;
 use oxihaul_platform::{PretendBrowser, Stream};
 use oxihaul_protocol::{
@@ -195,6 +195,29 @@ async fn takes_what_works_and_leaves_the_rest() {
         assert_eq!(request.headers["referer"], "http://a.test/page");
         assert_eq!(request.headers["user-agent"], "Firefox/162.0");
     }
+}
+
+/// The browser would only fill the same disk.
+#[tokio::test(flavor = "multi_thread")]
+async fn keeps_a_file_that_has_no_room() {
+    let test = Setup::with_app().await;
+    // More than a test machine has, less than file systems allow.
+    let huge = Behaviour::new(8 << 40);
+    let link = test.server.add("/a.bin", huge.clone());
+    // Still not if it's another file than the browser got.
+    let other = test.ask(&download(link.clone(), Some(1000)));
+    assert!(matches!(other, Answer::Failed { .. }));
+    test.wait_until_empty().await;
+
+    assert_eq!(test.ask(&download(link, Some(huge.size))), Answer::Done);
+    let downloads = test.engine.list().await.unwrap();
+    let [waits] = downloads.as_slice() else {
+        panic!("{downloads:?}");
+    };
+    assert_eq!(waits.state, State::Paused);
+    assert_eq!(waits.problem, Some(Problem::DiskFull));
+    assert_eq!(waits.file_name.as_deref(), Some("a.bin"));
+    assert_eq!(fs::read_dir(test.file("")).unwrap().count(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

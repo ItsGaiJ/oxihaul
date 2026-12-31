@@ -319,6 +319,22 @@ pub fn reserve(file: &File, path: &Path, size: u64) -> io::Result<()> {
     system::reserve(file, path, size)
 }
 
+/// What a folder has to offer for new files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Room {
+    /// Free bytes.
+    pub free: u64,
+    /// The same number as from [`disk_id`].
+    pub disk: u64,
+}
+
+/// Looks how much room there is in a folder. It doesn't need to exist yet. A disk
+/// that sleeps, or one in the network, can take a while to answer.
+pub fn room(folder: &Path) -> io::Result<Room> {
+    let there = folder.ancestors().find(|folder| folder.is_dir());
+    system::room(there.ok_or(io::ErrorKind::NotFound)?)
+}
+
 /// Turns a completely written file from [`reserve`] into an ordinary one.
 pub fn settle(file: &File) -> io::Result<()> {
     system::settle(file)
@@ -426,6 +442,21 @@ mod tests {
             ),
             "{error:?}"
         );
+    }
+
+    #[test]
+    fn a_folder_has_the_room_of_its_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        let file = open(&path);
+        // Also before the folder is made.
+        for folder in [dir.path(), &dir.path().join("new").join("deeper")] {
+            let room = room(folder).unwrap();
+            assert!(room.free > 0);
+            assert_eq!(room.disk, disk_id(&file).unwrap());
+        }
+        let nowhere = room(Path::new("")).unwrap_err();
+        assert_eq!(nowhere.kind(), io::ErrorKind::NotFound);
     }
 
     #[test]
