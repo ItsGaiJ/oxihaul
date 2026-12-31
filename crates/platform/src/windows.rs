@@ -7,7 +7,7 @@ use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::ptr::{null_mut, slice_from_raw_parts};
 use std::thread;
 use std::time::Duration;
@@ -38,7 +38,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{FILE_SET_SPARSE_BUFFER, FSCTL_SET_SPARSE};
 use windows_sys::Win32::System::Threading::{
-    CREATE_BREAKAWAY_FROM_JOB, DETACHED_PROCESS, GetCurrentProcess, OpenProcessToken,
+    CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, DETACHED_PROCESS, GetCurrentProcess,
+    OpenProcessToken,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GWLP_HWNDPARENT, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_APPWINDOW,
@@ -258,7 +259,8 @@ fn start(program: &Path, options: &[&str], flags: u32) -> io::Result<()> {
         .map(drop)
 }
 
-/// A job with the same limits as the one Firefox uses.
+/// Programs that end when this is dropped or this process ends, however that
+/// happens. Firefox uses the same limits.
 #[derive(Debug)]
 pub struct Job(OwnedHandle);
 
@@ -294,7 +296,7 @@ impl Job {
         Ok(Self(job))
     }
 
-    pub fn add(&self, program: &std::process::Child) -> io::Result<()> {
+    pub fn add(&self, program: &Child) -> io::Result<()> {
         use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
         // SAFETY: both handles are open.
         let added =
@@ -304,6 +306,36 @@ impl Job {
         }
         Ok(())
     }
+}
+
+#[derive(Debug)]
+pub struct Group(Job);
+
+impl Group {
+    /// What is left of the group ends too.
+    pub fn ended(self) {
+        drop(self.0);
+    }
+}
+
+pub fn start_group(command: &mut Command) -> io::Result<(Child, Group)> {
+    let job = Job::new()?;
+    let mut child = command.creation_flags(CREATE_NO_WINDOW).spawn()?;
+    if let Err(error) = job.add(&child) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
+    Ok((child, Group(job)))
+}
+
+pub fn installed(_name: &str) -> Option<PathBuf> {
+    None
+}
+
+#[allow(clippy::unnecessary_wraps)]
+pub fn make_executable(_path: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 pub fn open_file(path: &Path) -> io::Result<()> {

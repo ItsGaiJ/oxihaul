@@ -5,10 +5,10 @@ use std::ffi::CString;
 use std::fs::{self, DirBuilder, File};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::thread;
 
 use interprocess::local_socket::{ListenerOptions, Stream};
@@ -83,7 +83,7 @@ impl Job {
         Ok(Self(std::cell::RefCell::default()))
     }
 
-    pub fn add(&self, program: &std::process::Child) -> io::Result<()> {
+    pub fn add(&self, program: &Child) -> io::Result<()> {
         let id = libc::pid_t::try_from(program.id()).map_err(io::Error::other)?;
         self.0.borrow_mut().push(id);
         Ok(())
@@ -98,6 +98,52 @@ impl Drop for Job {
             unsafe { libc::kill(id, libc::SIGKILL) };
         }
     }
+}
+
+/// The number of a process group, until it has ended.
+#[derive(Debug)]
+pub struct Group(Option<libc::pid_t>);
+
+impl Group {
+    pub fn ended(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        if let Some(group) = self.0 {
+            // SAFETY: this only sends a signal. The first program of the group
+            // wasn't collected yet, so the number still belongs to it.
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+        }
+    }
+}
+
+pub fn start_group(command: &mut Command) -> io::Result<(Child, Group)> {
+    let child = command.process_group(0).spawn()?;
+    let id = libc::pid_t::try_from(child.id()).map_err(io::Error::other)?;
+    Ok((child, Group(Some(id))))
+}
+
+/// Apps that weren't started from a terminal on macOS don't have these two in
+/// their `PATH`.
+const MORE_PLACES: [&str; 2] = ["/usr/local/bin", "/opt/homebrew/bin"];
+
+pub fn installed(name: &str) -> Option<PathBuf> {
+    let path = env::var_os("PATH").unwrap_or_default();
+    env::split_paths(&path)
+        .filter(|folder| folder.is_absolute())
+        .chain(MORE_PLACES.map(PathBuf::from))
+        .map(|folder| folder.join(name))
+        .find(|file| {
+            file.metadata()
+                .is_ok_and(|info| info.is_file() && info.mode() & 0o111 != 0)
+        })
+}
+
+pub fn make_executable(path: &Path) -> io::Result<()> {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
 }
 
 /// In a session of its own, signals for this program's group don't reach it.
@@ -206,7 +252,7 @@ pub fn sync_parent(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::symlink;
 
     #[test]
     fn reads_the_language_of_a_locale() {
@@ -215,6 +261,12 @@ mod tests {
         for none in ["C", "C.UTF-8", "POSIX", ""] {
             assert_eq!(language_code(none), None, "{none}");
         }
+    }
+
+    #[test]
+    fn finds_programs_of_the_system() {
+        assert!(installed("sh").is_some_and(|path| path.is_absolute()));
+        assert_eq!(installed("oxihaul-does-not-exist"), None);
     }
 
     #[test]

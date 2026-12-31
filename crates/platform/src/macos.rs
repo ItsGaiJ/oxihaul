@@ -6,9 +6,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::unix;
 pub use crate::unix::{
-    Job, autostart, channel_path, check_owner, disk_id, language, notify, private, register_bridge,
-    remove_notifications, repair_autostart, set_autostart, set_up_notifications, start_detached,
-    start_installer, stay_above, unregister_bridge, updater, write_all_at,
+    Group, Job, autostart, channel_path, check_owner, disk_id, installed, language,
+    make_executable, notify, private, register_bridge, remove_notifications, repair_autostart,
+    set_autostart, set_up_notifications, start_detached, start_group, start_installer, stay_above,
+    unregister_bridge, updater, write_all_at,
 };
 
 pub fn open_file(path: &Path) -> io::Result<()> {

@@ -6,11 +6,13 @@ use std::env;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
 
 use directories::{ProjectDirs, UserDirs};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 mod channel;
+mod helpers;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -28,6 +30,7 @@ use macos as system;
 use windows as system;
 
 pub use channel::{Listener, Stream, connect, listen};
+pub use helpers::{HelperFile, HelperFiles, helper_files};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -146,6 +149,37 @@ pub fn start_detached(program: &Path, options: &[&str]) -> io::Result<()> {
     system::start_detached(program, options)
 }
 
+/// A program and everything it has started. They end when this is dropped, or
+/// together with this program if it crashes, where the system can do that.
+#[derive(Debug)]
+pub struct Group(system::Group);
+
+impl Group {
+    /// Call it once the program has ended by itself, and before its number can
+    /// belong to another one.
+    pub fn ended(self) {
+        self.0.ended();
+    }
+}
+
+/// Starts a helper program without a window of its own.
+pub fn start_group(command: &mut Command) -> io::Result<(Child, Group)> {
+    let (child, group) = system::start_group(command)?;
+    Ok((child, Group(group)))
+}
+
+/// Finds a program that the user has installed. Always `None` on Windows, where
+/// there's no usual place for programs like that.
+pub fn installed(name: &str) -> Option<PathBuf> {
+    system::installed(name)
+}
+
+/// Lets a program that Oxihaul downloaded for itself run. Windows needs nothing
+/// for that. Never use it for the user's downloads.
+pub fn make_executable(path: &Path) -> io::Result<()> {
+    system::make_executable(path)
+}
+
 /// Only for tests: programs started by a pretend browser. When this is dropped, they end the way
 /// Firefox ends the bridge: together with everything they started, except what
 /// was started with [`start_detached`].
@@ -157,7 +191,7 @@ impl PretendBrowser {
         system::Job::new().map(Self)
     }
 
-    pub fn adopt(&self, program: &std::process::Child) -> io::Result<()> {
+    pub fn adopt(&self, program: &Child) -> io::Result<()> {
         self.0.add(program)
     }
 }
