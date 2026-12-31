@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use oxihaul_media::Media;
 use tokio::sync::watch;
 
 pub use error::Error;
@@ -27,6 +28,7 @@ pub use model::{
     Appearance, Category, Checksum, Cookies, DEFAULT_AT_ONCE, Download, Id, NewDownload, Place,
     Preview, Problem, Progress, Settings, SiteRule, Sort, State, has_type, tidy_types,
 };
+pub use names::{from_response as file_name, sanitize as safe_name};
 
 use http::{Answer, Question, Visitor};
 use job::{Active, Control, Job};
@@ -87,6 +89,7 @@ struct Inner {
     client: reqwest::Client,
     store: Store,
     limiter: Limiter,
+    media: Arc<Media>,
     active: Mutex<HashMap<Id, Active>>,
 }
 
@@ -118,10 +121,16 @@ impl Engine {
             client: http::client(config.connect_timeout)?,
             store: Store::open(&config.data_dir.join("oxihaul.db"))?,
             limiter: Limiter::new(config.speed_limit),
+            media: Media::new(&config.data_dir),
             active: Mutex::default(),
             locks,
             config,
         })))
+    }
+
+    /// What finds and downloads videos.
+    pub fn media(&self) -> &Arc<Media> {
+        &self.0.media
     }
 
     /// Asks the server for a file's name and size, without downloading it.
@@ -286,13 +295,14 @@ impl Engine {
     /// finished file stays unless `delete_file` is set.
     pub async fn remove(&self, id: Id, delete_file: bool) -> Result<(), Error> {
         let (lock, download) = self.take_over(id).await?;
-        let file = match download.state {
-            State::Done if delete_file => download.path(),
-            State::Done => None,
-            _ => download.part_path(),
-        };
-        if let Some(file) = file {
-            delete_if_there(&file)?;
+        match download.state {
+            State::Done if delete_file => {
+                if let Some(file) = download.path() {
+                    delete_if_there(&file)?;
+                }
+            }
+            State::Done => {}
+            _ => delete_part(&download).await?,
         }
         self.0.store.delete(id).await?;
         lock.delete();
@@ -354,9 +364,7 @@ impl Engine {
         if download.state == State::Done {
             return Err(Error::AlreadyDone(id));
         }
-        if let Some(part) = download.part_path() {
-            delete_if_there(&part)?;
-        }
+        delete_part(&download).await?;
         self.0.store.reset(id).await
     }
 
@@ -524,6 +532,16 @@ impl Inner {
             .into_iter()
             .filter(|rule| rule.covers(host))
             .max_by_key(|rule| rule.site.len()))
+    }
+}
+
+/// Deletes what is unfinished. The names were recorded before anything was
+/// created, so this is never someone else's file.
+async fn delete_part(download: &Download) -> io::Result<()> {
+    match download.part_path() {
+        Some(folder) if download.media.is_some() => job::delete_folder(folder).await,
+        Some(file) => delete_if_there(&file),
+        None => Ok(()),
     }
 }
 

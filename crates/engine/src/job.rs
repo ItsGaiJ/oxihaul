@@ -3,10 +3,12 @@
 //! A job owns a few workers, one for each connection. The job decides what they
 //! do, saves progress and handles failures; workers only move bytes.
 
+mod media;
+
 use std::fs::File;
 use std::future::pending;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,6 +20,8 @@ use sha2::{Digest, Sha256, Sha512};
 use tokio::sync::watch;
 use tokio::task::{JoinSet, spawn_blocking};
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep, sleep_until, timeout};
+
+pub use media::delete_folder;
 
 use crate::http::{self, Answer, Question, Refusal, Visitor};
 use crate::limiter::Limiter;
@@ -211,6 +215,9 @@ impl Job {
     ) -> Result<(), Ended> {
         if self.was_already_renamed() {
             return Ok(());
+        }
+        if let Some(recipe) = self.download.media.clone() {
+            return self.make(recipe, stopping).await;
         }
         self.visitor = self.inner.store.visitor(self.download.id).await?;
         let (file, segments, first) = if self.download.written > 0 {
@@ -410,14 +417,39 @@ impl Job {
         Ok(())
     }
 
-    /// Picks a free name, records it and only then creates the file. A crash in
-    /// between can't leave a file that nobody knows about.
     async fn create(
         &mut self,
         name: String,
         meta: Meta,
         segments: &Segments,
     ) -> Result<File, Ended> {
+        let size = meta.size;
+        let (file, part) = self
+            .begin(name, meta, segments.save(), |part| {
+                let mut options = File::options();
+                options.read(true).write(true).create_new(true).open(part)
+            })
+            .await?;
+        if let Some(size) = size
+            && let Err(error) = oxihaul_platform::reserve(&file, &part, size)
+        {
+            drop(file);
+            let _ = crate::delete_if_there(&part);
+            self.inner.store.reset(self.download.id).await?;
+            return Err(Ended::file(&error));
+        }
+        Ok(file)
+    }
+
+    /// Picks a free name, records it and only then creates the file with `make`.
+    /// A crash in between can't leave a file that nobody knows about.
+    async fn begin<T>(
+        &mut self,
+        name: String,
+        meta: Meta,
+        segments: Vec<Saved>,
+        make: impl Fn(&Path) -> io::Result<T>,
+    ) -> Result<(T, PathBuf), Ended> {
         let store = &self.inner.store;
         let folder = self.download.folder.clone();
         std::fs::create_dir_all(&folder).map_err(|error| Ended::file(&error))?;
@@ -432,15 +464,14 @@ impl Job {
                     folder.clone(),
                     file_name.clone(),
                     meta.clone(),
-                    segments.save(),
+                    segments.clone(),
                 )
                 .await?;
             if !free {
                 continue;
             }
             let part = folder.join(&part_name);
-            let mut options = File::options();
-            match options.read(true).write(true).create_new(true).open(&part) {
+            match make(&part) {
                 Ok(file) => {
                     self.download.file_name = Some(file_name);
                     self.download.part_name = Some(part_name);
@@ -462,15 +493,7 @@ impl Job {
             progress.size = meta.size;
             progress.file_name = self.download.file_name.clone();
         });
-        if let Some(size) = meta.size
-            && let Err(error) = oxihaul_platform::reserve(&file, &part, size)
-        {
-            drop(file);
-            let _ = crate::delete_if_there(&part);
-            store.reset(self.download.id).await?;
-            return Err(Ended::file(&error));
-        }
-        Ok(file)
+        Ok((file, part))
     }
 
     fn meta(&self) -> Meta {
@@ -734,16 +757,17 @@ impl Job {
         self.rename(&part).await
     }
 
-    async fn rename(&mut self, part: &Path) -> Result<(), Ended> {
+    /// Gives the finished file its name in the folder.
+    async fn rename(&mut self, finished: &Path) -> Result<(), Ended> {
         let folder = self.download.folder.clone();
         let mut name = self.download.file_name.clone().unwrap_or_default();
         let wanted = name.clone();
         loop {
-            let (from, to) = (part.to_path_buf(), folder.join(&name));
+            let (from, to) = (finished.to_path_buf(), folder.join(&name));
             // Check for names that differ only in capitals too.
             let mut taken = names::taken_in(&folder).map_err(|error| Ended::file(&error))?;
             taken.remove(&names::fold(
-                &part.file_name().unwrap_or_default().to_string_lossy(),
+                self.download.part_name.as_deref().unwrap_or_default(),
             ));
             let result = if taken.contains(&names::fold(&name)) {
                 Err(io::ErrorKind::AlreadyExists.into())

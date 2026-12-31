@@ -41,6 +41,11 @@ impl Limiter {
         bucket.filled = Instant::now();
     }
 
+    /// Bytes per second.
+    pub fn rate(&self) -> Option<u64> {
+        self.0.lock().unwrap().rate
+    }
+
     /// Waits until `amount` bytes fit within the limit.
     pub async fn take(&self, amount: usize) {
         let mut left = amount as f64;

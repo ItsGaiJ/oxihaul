@@ -4,6 +4,8 @@ use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
 
+use oxihaul_media::Recipe;
+
 use crate::Error;
 
 pub type Id = i64;
@@ -73,6 +75,8 @@ stored_enum! {
         File = "file",
         /// Oxihaul was closed or crashed during the download.
         Interrupted = "interrupted",
+        /// The programs that download videos aren't there.
+        NoHelpers = "no_helpers",
     }
 }
 
@@ -114,6 +118,8 @@ pub struct NewDownload {
     pub category: Option<Id>,
     /// What the file's type decides, once its name is known.
     pub sort: Sort,
+    /// For a video or its audio. Then `url` is the page, not the file.
+    pub media: Option<Recipe>,
 }
 
 impl NewDownload {
@@ -130,6 +136,7 @@ impl NewDownload {
             connections: None,
             category: None,
             sort: Sort::Off,
+            media: None,
         }
     }
 }
@@ -305,6 +312,8 @@ pub struct Download {
     pub connections: Option<u32>,
     pub category: Option<Id>,
     pub(crate) sort: Sort,
+    /// How to make the file, if it's a video or its audio.
+    pub media: Option<Recipe>,
     /// Whether it is in the queue, and starts by itself when it's its turn.
     pub waiting: bool,
     /// Seconds since 1970.
@@ -327,6 +336,8 @@ impl Download {
         Some(self.folder.join(self.file_name.as_ref()?))
     }
 
+    /// The unfinished file. For a video, it's a folder with everything that is
+    /// needed to make it.
     pub(crate) fn part_path(&self) -> Option<PathBuf> {
         Some(self.folder.join(self.part_name.as_ref()?))
     }

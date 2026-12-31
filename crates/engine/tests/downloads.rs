@@ -8,6 +8,7 @@ use oxihaul_engine::{
     Category, Config, Cookies, Engine, Error, Id, NewDownload, Problem, Progress, Running,
     Settings, SiteRule, Sort, State,
 };
+use oxihaul_media::{Helper, Page, Recipe, Then};
 use oxihaul_test_server::{Behaviour, TestServer};
 use tempfile::TempDir;
 
@@ -1198,4 +1199,231 @@ async fn some_downloads_stay_with_the_browser() {
     assert!(matches!(refused, Err(Error::BadSite)));
     let nameless = test.engine.save_category(Category::default()).await;
     assert!(matches!(nameless, Err(Error::NoName)));
+}
+
+/// A page with a video of 720p, its sound, and what else it says.
+fn add_video(test: &Setup, more: serde_json::Value) -> String {
+    let link = |name: &str| test.server.url(name);
+    let mut page = serde_json::json!({"title": "Clip", "formats": [
+        {"format_id": "v", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 720,
+         "filesize": 300_000, "protocol": "https", "url": link("/v")},
+        {"format_id": "a", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 128,
+         "filesize": 100_000, "protocol": "https", "url": link("/a")},
+    ]});
+    for (name, value) in more.as_object().unwrap() {
+        page[name] = value.clone();
+    }
+    test.server.add("/v", Behaviour::new(300_000));
+    test.server.add("/a", Behaviour::new(100_000));
+    test.server.add("/watch", Behaviour::page(page.to_string()))
+}
+
+async fn video(test: &Setup, choice: &str, more: serde_json::Value) -> NewDownload {
+    let data_dir = &test.config.data_dir;
+    oxihaul_stand_in::install(data_dir, &[Helper::YtDlp, Helper::Ffmpeg]);
+    let page = Page {
+        url: add_video(test, more),
+        referer: None,
+        media_url: None,
+    };
+    let listing = test.engine.media().list(&page).await.unwrap();
+    let choice = listing.choice(choice).unwrap();
+    NewDownload {
+        file_name: Some(listing.file_name(choice)),
+        media: Some(choice.recipe.clone()),
+        ..NewDownload::new(&listing.link, &test.files)
+    }
+}
+
+#[tokio::test]
+async fn makes_a_video_and_its_audio() {
+    let test = Setup::new().await;
+    let new = video(&test, "video-720-mp4", serde_json::json!({})).await;
+    let mut new = NewDownload {
+        sort: Sort::Folder,
+        ..new
+    };
+    let mut videos = test.engine.categories().await.unwrap().remove(0);
+    videos.folder = Some(test.files.join("Videos"));
+    test.engine.save_category(videos.clone()).await.unwrap();
+    let running = test.begin(new.clone()).await;
+    let id = running.id;
+    let done = running.ended().await;
+    assert_done(&done);
+    assert_eq!((done.received, done.size), (400_000, Some(400_000)));
+    let saved = test.engine.get(id).await.unwrap();
+    assert_eq!((saved.size, saved.written), (Some(400_000), 400_000));
+    assert_eq!(saved.category, Some(videos.id));
+    let file = Behaviour::new(400_000);
+    let made = fs::read(test.files.join("Videos").join("Clip.mp4")).unwrap();
+    assert!(made[..300_000] == file.read(0, 300_000)[..]);
+    assert!(made[300_000..] == file.read(0, 100_000)[..]);
+
+    // The same name again, without a category.
+    new.sort = Sort::Off;
+    new.folder = test.files.join("Videos");
+    assert_done(&test.begin(new).await.ended().await);
+    let mut names: Vec<_> = fs::read_dir(test.files.join("Videos"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["Clip (1).mp4", "Clip.mp4"]);
+
+    let sound = video(&test, "audio-m4a", serde_json::json!({})).await;
+    assert_done(&test.begin(sound).await.ended().await);
+    test.check("Clip.m4a", &Behaviour::new(100_000));
+}
+
+#[tokio::test]
+async fn a_video_pauses_continues_and_leaves_nothing() {
+    let test = Setup::new().await;
+    let new = video(&test, "video-720-mp4", serde_json::json!({})).await;
+    test.server.change("/a", |file| file.speed = Some(50_000));
+    let running = test.begin(new.clone()).await;
+    let id = running.id;
+    let enough = |now: &Progress| now.received > 310_000;
+    running.progress().wait_for(enough).await.unwrap();
+    test.engine.pause(id).await.unwrap();
+    assert_eq!(running.ended().await.state, State::Paused);
+    assert_eq!(test.names(), ["Clip.mp4.part"]);
+    assert!(test.engine.get(id).await.unwrap().written > 310_000);
+    let sent = test.server.stats("/v").bytes_sent;
+    test.server.change("/a", |file| file.speed = None);
+    assert_done(&test.resume(id).await);
+    assert_eq!(test.server.stats("/v").bytes_sent, sent);
+    assert_eq!(test.names(), ["Clip.mp4"]);
+
+    // Cancelled while it runs, and while it is paused.
+    test.server.change("/a", |file| file.speed = Some(20_000));
+    for pause in [false, true] {
+        let running = test.begin(new.clone()).await;
+        running.progress().wait_for(enough).await.unwrap();
+        assert_eq!(test.names().len(), 2);
+        if pause {
+            test.engine.pause(running.id).await.unwrap();
+        }
+        test.engine.remove(running.id, false).await.unwrap();
+        assert_eq!(test.names(), ["Clip.mp4"]);
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_video_stops_the_joining() {
+    let test = Setup::new().await;
+    let slow = serde_json::json!({"stand_in_slow_join": true});
+    let new = video(&test, "video-720-mp4", slow).await;
+    let running = test.begin(new).await;
+    let mut progress = running.progress();
+    let finishing = |now: &Progress| now.state == State::Finishing;
+    progress.wait_for(finishing).await.unwrap();
+    let held = test.files.join("Clip.mp4.part").join("media.temp.mkv");
+    while !held.exists() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    test.engine.remove(running.id, false).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(test.names().is_empty(), "{:?}", test.names());
+}
+
+#[tokio::test]
+async fn a_video_survives_a_crash_at_the_end() {
+    let test = Setup::new().await;
+    let new = video(&test, "audio-m4a", serde_json::json!({})).await;
+    let id = test.engine.add(new).await.unwrap();
+    assert_done(&test.resume(id).await);
+    let file = test.files.join("Clip.m4a");
+    let folder = test.files.join("Clip.m4a.part");
+    let asked = test.server.stats("/watch").requests.len();
+    let crash = || {
+        let db = rusqlite::Connection::open(test.config.data_dir.join("oxihaul.db")).unwrap();
+        db.execute("UPDATE downloads SET state = 'finishing'", [])
+            .unwrap();
+    };
+
+    // The file has its name, but the folder is still there.
+    crash();
+    fs::create_dir(&folder).unwrap();
+    assert_done(&test.resume(id).await);
+    assert_eq!(test.names(), ["Clip.m4a"]);
+
+    // The file is complete, but still in the folder.
+    crash();
+    fs::create_dir(&folder).unwrap();
+    fs::rename(&file, folder.join("media.m4a")).unwrap();
+    assert_done(&test.resume(id).await);
+    assert_eq!(test.names(), ["Clip.m4a"]);
+    test.check("Clip.m4a", &Behaviour::new(100_000));
+    assert_eq!(test.server.stats("/watch").requests.len(), asked);
+}
+
+#[tokio::test]
+async fn a_video_can_fail() {
+    let test = Setup::with(|config| config.attempts = 3).await;
+    let new = video(&test, "audio-m4a", serde_json::json!({})).await;
+
+    // Busy for a while: it tries again.
+    test.server.change("/a", |file| file.busy_left = 2);
+    assert_done(&test.begin(new.clone()).await.ended().await);
+    // Busy for good.
+    test.server.change("/a", |file| file.busy_left = 1000);
+    let running = test.begin(new.clone()).await;
+    let id = running.id;
+    let failed = running.ended().await;
+    assert_failed(&failed, Problem::Network);
+    let message = failed.message.unwrap();
+    assert!(!message.contains("://"), "{message}");
+    // Starting over works.
+    test.server.change("/a", |file| file.busy_left = 0);
+    test.engine.restart(id).await.unwrap();
+    assert_done(&test.resume(id).await);
+
+    // The format is gone.
+    let mut other = new.clone();
+    other.media.as_mut().unwrap().formats = "x".into();
+    assert_failed(&test.begin(other).await.ended().await, Problem::Server);
+    fs::remove_dir_all(test.config.data_dir.join("helpers")).unwrap();
+    // On other systems, an installed one could take its place.
+    if test.engine.media().helpers().find(Helper::YtDlp).is_none() {
+        let failed = test.begin(new).await.ended().await;
+        assert_failed(&failed, Problem::NoHelpers);
+    }
+}
+
+#[tokio::test]
+async fn sound_of_another_type_gets_its_own_name() {
+    let test = Setup::new().await;
+    let new = video(
+        &test,
+        "audio-m4a",
+        serde_json::json!({"stand_in_sound": "opus"}),
+    )
+    .await;
+    let new = NewDownload {
+        media: new.media.map(|recipe| Recipe {
+            then: Then::Extract,
+            ..recipe
+        }),
+        ..new
+    };
+    let done = test.begin(new).await.ended().await;
+    assert_done(&done);
+    assert_eq!(done.file_name.as_deref(), Some("Clip.opus"));
+    assert_eq!(test.names(), ["Clip.opus"]);
+}
+
+#[tokio::test]
+async fn a_new_speed_limit_reaches_a_running_video() {
+    let test = Setup::new().await;
+    let new = video(&test, "video-720-mp4", serde_json::json!({})).await;
+    test.engine.set_speed_limit(Some(20_000));
+    let start = Instant::now();
+    let running = test.begin(new).await;
+    let began = |now: &Progress| now.received > 0;
+    running.progress().wait_for(began).await.unwrap();
+    // With the old limit, this would take 20 seconds.
+    test.engine.set_speed_limit(None);
+    assert_done(&running.ended().await);
+    assert!(start.elapsed() < Duration::from_secs(10));
+    assert_eq!(test.names(), ["Clip.mp4"]);
 }

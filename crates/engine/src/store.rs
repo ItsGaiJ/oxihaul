@@ -24,8 +24,11 @@ const LONGEST_WAIT: Duration = Duration::from_secs(10);
 
 /// Each one brings the database to the next version, starting from an empty one.
 /// Add another when a table changes, and never edit those that were released.
-const MIGRATIONS: [&str; 4] = [VERSION_1, VERSION_2, VERSION_3, VERSION_4];
+const MIGRATIONS: [&str; 5] = [VERSION_1, VERSION_2, VERSION_3, VERSION_4, VERSION_5];
 const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
+
+/// How to make the file, for a video or its audio.
+const VERSION_5: &str = "ALTER TABLE downloads ADD COLUMN media TEXT;";
 
 /// The queue, where lower turns come first, and the first categories.
 const VERSION_4: &str = "
@@ -164,12 +167,15 @@ impl Store {
 
     pub async fn add(&self, new: NewDownload) -> Result<Id, Error> {
         let folder = new.folder.to_str().ok_or(Error::BadFolder)?.to_owned();
+        let media = new
+            .media
+            .and_then(|recipe| serde_json::to_string(&recipe).ok());
         self.run(move |db| {
             db.execute(
                 "INSERT INTO downloads
                  (url, page_url, folder, wanted_name, checksum, speed_limit, connections, created_at,
-                  user_agent, cookies, category_id, sort)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                  user_agent, cookies, category_id, sort, media)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     new.url,
                     new.page_url,
@@ -187,6 +193,7 @@ impl Store {
                         Sort::Category => 1,
                         Sort::Folder => 2,
                     },
+                    media,
                 ],
             )?;
             Ok(db.last_insert_rowid())
@@ -862,7 +869,8 @@ fn select(rest: &str) -> String {
         "SELECT id, url, page_url, folder, wanted_name, file_name, part_name, size, etag,
          last_modified, resumable, state, problem, message, warning, checksum, speed_limit,
          connections, created_at, finished_at, move_to, category_id, sort, turn IS NOT NULL,
-         (SELECT COALESCE(SUM(written), 0) FROM segments WHERE download_id = downloads.id)
+         (SELECT COALESCE(SUM(written), 0) FROM segments WHERE download_id = downloads.id),
+         media
          FROM downloads {rest}"
     )
 }
@@ -871,6 +879,7 @@ fn read(row: &Row) -> rusqlite::Result<Download> {
     let state: String = row.get(11)?;
     let problem: Option<String> = row.get(12)?;
     let checksum: Option<String> = row.get(15)?;
+    let media: Option<String> = row.get(25)?;
     Ok(Download {
         id: row.get(0)?,
         url: row.get(1)?,
@@ -901,6 +910,7 @@ fn read(row: &Row) -> rusqlite::Result<Download> {
         },
         waiting: row.get(23)?,
         written: unsigned(row.get(24)?),
+        media: media.and_then(|text| serde_json::from_str(&text).ok()),
     })
 }
 
