@@ -1,0 +1,9 @@
+Archives http://site.test/pub/tools/tool-1.2.zip
+Archives http://site.test/pub/tools/tool-1.2.tar.gz
+Other http://site.test/pub/tools/SETUP.EXE
+Other http://site.test/pub/tools/Big%20File.7z.001
+Other http://site.test/pub/tools/Big%20File.7z.002
+Archives http://site.test/pub/tools/disk.iso?mirror=2&fast=1
+Other http://other.test/linux/tool_1.2_amd64.deb
+Documents http://site.test/pub/tools/get.php?file=manual.pdf
+Documents http://site.test/pub/tools/SHA256SUMS.txt

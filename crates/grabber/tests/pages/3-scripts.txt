@@ -1,0 +1,11 @@
+Video http://site.test/old/intro.avi
+Video http://site.test/media/talk-1080.mp4
+Video http://site.test/media/talk-720.mp4?token=a1&e=9.mp4
+Audio http://other.test/media/talk.m4a
+Documents http://site.test/media/slides.pdf
+Documents http://site.test/media/notes.docx
+Archives http://site.test/media/code.zip
+Audio http://site.test/media/part2.mp3
+Archives http://site.test/media/extra.rar
+Images http://site.test/media/poster.jpg
+Images http://site.test/media/still.png

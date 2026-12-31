@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html>
+<head><title>Player</title></head>
+<body>
+  <div id="player"></div>
+  <!-- Old player: http://site.test/old/intro.avi -->
+  <script type="application/json">
+    {"sources":[{"file":"http:\/\/site.test\/media\/talk-1080.mp4","label":"1080p"},
+     {"file":"http:\/\/site.test\/media\/talk-720.mp4?token=a1\u0026e=9.mp4","label":"720p"}],
+     "audio":"http:\u002F\u002Fother.test\u002Fmedia\u002Ftalk.m4a"}
+  </script>
+  <script>
+    var state = "{\"slides\":\"http://site.test/media/slides.pdf\"}";
+    var links = ['http://site.test/media/notes.docx', 'http://site.test/media/code.zip'];
+    var template = `http://site.test/media/${name}.zip`;
+    var next = "http\x3A\x2F\x2Fsite.test\x2Fmedia\x2Fpart2.mp3";
+    var html = '<a href="/media/extra.rar">Extra</a>';
+    document.getElementById("player").innerHTML = "<p>Ready</p>";
+  </script>
+  <a href="#" onclick="window.open('http://site.test/media/poster.jpg'); return false">Poster</a>
+  <noscript><img src="/media/still.png"></noscript>
+</body>
+</html>

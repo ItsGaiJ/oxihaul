@@ -12,6 +12,8 @@ use directories::{ProjectDirs, UserDirs};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 mod channel;
+#[cfg(windows)]
+mod desktop;
 mod helpers;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -37,6 +39,8 @@ pub enum Error {
     /// The feature doesn't exist on this system, or not yet.
     #[error("{0} isn't supported on this system")]
     Unsupported(&'static str),
+    #[error("another program already uses this key")]
+    HotkeyTaken,
     #[error("the user's home folder can't be found")]
     NoHomeFolder,
     #[error(transparent)]
@@ -194,6 +198,61 @@ impl PretendBrowser {
     pub fn adopt(&self, program: &Child) -> io::Result<()> {
         self.0.add(program)
     }
+}
+
+/// Whether what is behind the clear parts of a window shows. Elsewhere, they may be
+/// black.
+pub fn clear_windows() -> bool {
+    system::CLEAR_WINDOWS
+}
+
+/// Only for tests: how many windows of a program can be seen.
+pub fn visible_windows(program: &Child) -> Result<usize, Error> {
+    system::visible_windows(program)
+}
+
+/// Only for tests: presses [`HOTKEY`], as the user would.
+pub fn press_hotkey() -> Result<(), Error> {
+    system::press_hotkey()
+}
+
+/// Only for tests: puts texts on the user's clipboard, and what was there back when
+/// this is dropped.
+pub struct BorrowedClipboard(system::BorrowedClipboard);
+
+impl BorrowedClipboard {
+    /// Gives `None` if it holds something that can't be put back.
+    pub fn new() -> Result<Option<Self>, Error> {
+        Ok(system::BorrowedClipboard::new()?.map(Self))
+    }
+
+    pub fn copy(&mut self, text: &str) -> Result<(), Error> {
+        self.0.copy(text)
+    }
+}
+
+/// Goes on until this is dropped.
+#[derive(Debug)]
+pub struct Watch(#[allow(dead_code, reason = "only its end matters")] system::Watch);
+
+/// The keys for [`watch_hotkey`], as people write them.
+pub const HOTKEY: &str = "Ctrl+Shift+F9";
+
+/// Calls `copied` with each text that any program copies, on another thread. Leaves
+/// out what a program marks as secret, such as passwords.
+pub fn watch_clipboard(copied: impl Fn(String) + Send + 'static) -> Result<Watch, Error> {
+    system::watch_clipboard(copied).map(Watch)
+}
+
+/// Calls `pressed` when the user presses [`HOTKEY`] in any program, on another
+/// thread.
+pub fn watch_hotkey(pressed: impl Fn() + Send + 'static) -> Result<Watch, Error> {
+    system::watch_hotkey(pressed).map(Watch)
+}
+
+/// Whether the two above work here.
+pub fn can_watch() -> bool {
+    system::CAN_WATCH
 }
 
 /// Shows a notification. The text may come from outside: it is never read as

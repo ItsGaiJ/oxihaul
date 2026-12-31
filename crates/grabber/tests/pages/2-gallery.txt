@@ -1,0 +1,20 @@
+Images http://site.test/img/cover.jpg
+Video http://other.test/v/trailer.mp4
+Images http://site.test/img/full/beach.jpg
+Images http://site.test/img/small/beach.jpg
+Images http://site.test/img/small/hills.webp
+Images http://site.test/img/town-480.png
+Images http://site.test/img/lake.jpeg
+Video http://site.test/v/film.webm
+Video http://site.test/v/film.mp4
+WebAssets http://site.test/v/film.vtt
+Audio http://site.test/a/waves.ogg
+Audio http://site.test/a/waves.flac
+Video http://site.test/v/bonus.mkv
+Images http://site.test/img/back.gif
+# JDownloader looks for neither `srcset` nor `poster`.
++Images http://site.test/img/town-960.png
++Images http://site.test/img/lake.avif
++Images http://site.test/img/poster.png
+# It drops links without a file type, even from pictures.
++Images http://site.test/thumb?id=12

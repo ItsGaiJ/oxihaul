@@ -1,0 +1,12 @@
+Archives http://site.test/f/mix.part1.rar
+Archives http://site.test/f/mix.part2.rar
+Archives http://www.other.test/f/mix.zip
+Audio http://other.test/f/mix_(live).mp3
+Images http://site.test/f/cover.png
+Documents http://site.test/f/readme.txt
+Archives http://site.test/f/hidden.7z
+Archives http://site.test/f/very-long-name-of-a-file.zip
+Documents http://other.test/f/book.epub
+Audio http://other.test/f/song.flac
+Other http://site.test/f/setup-for-windows.msi
+Archives http://site.test/f/secret.tar

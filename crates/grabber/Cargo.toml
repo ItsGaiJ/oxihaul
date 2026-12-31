@@ -7,5 +7,19 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+base64.workspace = true
+# Reads pages whose link was pasted. Only its tokenizer: building the tree of a
+# page made to be slow can take minutes.
+html5ever = "0.40"
+oxihaul-engine.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+
+[dev-dependencies]
+oxihaul-test-server.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
 [lints]
 workspace = true

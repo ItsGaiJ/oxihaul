@@ -1,0 +1,20 @@
+Images http://site.test/favicon.png
+WebAssets http://site.test/js/app.js
+Images http://site.test/img/line.png
+Documents http://site.test/embed/report.pdf
+Other http://site.test/media/intro.swf
+Documents http://site.test/docs/report.doc
+Documents http://site.test/docs/figures.xls
+Documents http://site.test/docs/slides.pptx
+Documents http://site.test/docs/figures.csv
+# JDownloader doesn't read relative links in styles.
++Images http://site.test/img/paper.png
+# These types aren't in its list.
++WebAssets http://site.test/css/site.css
++WebAssets http://site.test/dir/print.css
++WebAssets http://site.test/fonts/text.woff2
++Images http://site.test/media/model.svg
++Documents http://site.test/docs/figures.xlsx
++WebAssets http://site.test/docs/data.json
+# Only the server knows what this is.
++Other http://site.test/download?id=5

@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Reports</title>
+  <link rel="stylesheet" href="/css/site.css">
+  <link rel="icon" href="/favicon.png">
+  <link rel="preload" as="font" href="/fonts/text.woff2">
+  <script src="/js/app.js"></script>
+  <style>
+    @import "print.css";
+    body { background: url(/img/paper.png); }
+    h1 { background: url("http://site.test/img/line.png"); }
+  </style>
+</head>
+<body>
+  <iframe src="/embed/report.pdf"></iframe>
+  <embed src="/media/intro.swf">
+  <object data="/media/model.svg"></object>
+  <a href="/docs/report.doc">Word</a>
+  <a href="/docs/figures.xls">Excel</a>
+  <a href="/docs/slides.pptx">Slides</a>
+  <a href="/docs/figures.csv">CSV</a>
+  <a href="/docs/figures.xlsx">New Excel</a>
+  <a href="/docs/data.json">Data</a>
+  <a href="/download?id=5">Everything</a>
+  <a href="ftp://site.test/old.zip">Old</a>
+  <button id="load">Load</button>
+</body>
+</html>

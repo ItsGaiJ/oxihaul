@@ -45,7 +45,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GWLP_HWNDPARENT, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_APPWINDOW,
 };
 
+pub use crate::desktop::{
+    BorrowedClipboard, Watch, press_hotkey, visible_windows, watch_clipboard, watch_hotkey,
+};
 use crate::{Error, PORTABLE, Updater};
+
+pub const CAN_WATCH: bool = true;
+pub const CLEAR_WINDOWS: bool = true;
 
 const NAME: &str = "Oxihaul";
 /// Windows shows this app's notifications under the name registered for it.

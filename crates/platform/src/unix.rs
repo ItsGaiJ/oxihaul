@@ -26,6 +26,42 @@ pub fn repair_autostart() -> Result<(), Error> {
     Err(Error::Unsupported("starting at login"))
 }
 
+// macOS and X11 could do these, but nobody has tried it there. Wayland can't.
+
+pub const CAN_WATCH: bool = false;
+pub const CLEAR_WINDOWS: bool = false;
+
+#[derive(Debug)]
+pub enum Watch {}
+
+pub fn watch_clipboard(_copied: impl Fn(String) + Send + 'static) -> Result<Watch, Error> {
+    Err(Error::Unsupported("watching the clipboard"))
+}
+
+pub fn watch_hotkey(_pressed: impl Fn() + Send + 'static) -> Result<Watch, Error> {
+    Err(Error::Unsupported("a key for every program"))
+}
+
+pub fn visible_windows(_program: &Child) -> Result<usize, Error> {
+    Err(Error::Unsupported("counting windows"))
+}
+
+pub fn press_hotkey() -> Result<(), Error> {
+    Err(Error::Unsupported("the key for the link grabber"))
+}
+
+pub enum BorrowedClipboard {}
+
+impl BorrowedClipboard {
+    pub fn new() -> Result<Option<Self>, Error> {
+        Err(Error::Unsupported("using the clipboard"))
+    }
+
+    pub fn copy(&mut self, _text: &str) -> Result<(), Error> {
+        match *self {}
+    }
+}
+
 pub fn stay_above(_window: RawWindowHandle, _owner: RawWindowHandle) -> Result<(), Error> {
     Err(Error::Unsupported("keeping a window on top of another"))
 }

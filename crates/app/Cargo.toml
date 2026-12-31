@@ -19,6 +19,7 @@ path = "src/main.rs"
 clap.workspace = true
 jiff.workspace = true
 oxihaul-engine.workspace = true
+oxihaul-grabber.workspace = true
 oxihaul-media.workspace = true
 oxihaul-platform.workspace = true
 oxihaul-protocol.workspace = true
@@ -35,6 +36,7 @@ slint-build.workspace = true
 winresource = { version = "0.1.34", default-features = false }
 
 [dev-dependencies]
+base64.workspace = true
 oxihaul-stand-in.workspace = true
 oxihaul-test-server.workspace = true
 tempfile.workspace = true

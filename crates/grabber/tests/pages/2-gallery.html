@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Holiday</title>
+  <meta property="og:image" content="http://site.test/img/cover.jpg">
+  <meta property="og:video" content="http://other.test/v/trailer.mp4">
+</head>
+<body>
+  <a href="/img/full/beach.jpg"><img src="/img/small/beach.jpg" alt="Beach"></a>
+  <a href="/photo/7"><img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" data-src="/img/small/hills.webp"></a>
+  <img src="/img/town-480.png" srcset="/img/town-480.png 480w, /img/town-960.png 960w">
+  <img src="/thumb?id=12" alt="Without a type">
+  <picture>
+    <source srcset="/img/lake.avif" type="image/avif">
+    <img src="/img/lake.jpeg">
+  </picture>
+  <video poster="/img/poster.png" controls>
+    <source src="/v/film.webm" type="video/webm">
+    <source src="/v/film.mp4" type="video/mp4">
+    <track src="/v/film.vtt" kind="captions">
+  </video>
+  <audio src="/a/waves.ogg"></audio>
+  <a href="/a/waves.flac" download="Waves at night.flac">FLAC</a>
+  <div class="player" data-file="/v/bonus.mkv" data-width="640"></div>
+  <div style="background: url('http://site.test/img/back.gif')"></div>
+</body>
+</html>
