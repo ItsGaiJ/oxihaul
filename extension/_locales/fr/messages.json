@@ -1,0 +1,62 @@
+{
+  "description": {
+    "message": "Confie les téléchargements et les vidéos au gestionnaire de téléchargement Oxihaul."
+  },
+  "button": {
+    "message": "Télécharger avec Oxihaul"
+  },
+  "looking": {
+    "message": "Recherche des formats…"
+  },
+  "needed": {
+    "message": "Pour les vidéos, Oxihaul utilise deux programmes libres : yt-dlp et FFmpeg."
+  },
+  "getThem": {
+    "message": "Les installer ($SIZE$ Mo)",
+    "placeholders": {
+      "size": {
+        "content": "$1"
+      }
+    }
+  },
+  "getting": {
+    "message": "Installation : $PERCENT$ %",
+    "placeholders": {
+      "percent": {
+        "content": "$1"
+      }
+    }
+  },
+  "video": {
+    "message": "Vidéo"
+  },
+  "audioOnly": {
+    "message": "Audio seul"
+  },
+  "converted": {
+    "message": "$TYPE$ (converti)",
+    "placeholders": {
+      "type": {
+        "content": "$1"
+      }
+    }
+  },
+  "needsEngine": {
+    "message": "Ce site a plus de formats avec Deno."
+  },
+  "getEngine": {
+    "message": "Installer Deno"
+  },
+  "units": {
+    "message": "Ko Mo Go To"
+  },
+  "starting": {
+    "message": "Démarrage…"
+  },
+  "started": {
+    "message": "Oxihaul s’occupe du téléchargement."
+  },
+  "noAnswer": {
+    "message": "Oxihaul ne répond pas."
+  }
+}

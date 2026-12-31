@@ -1,0 +1,62 @@
+{
+  "description": {
+    "message": "Hands downloads and videos over to the Oxihaul download manager."
+  },
+  "button": {
+    "message": "Download with Oxihaul"
+  },
+  "looking": {
+    "message": "Looking for formats…"
+  },
+  "needed": {
+    "message": "For videos, Oxihaul uses two free programs: yt-dlp and FFmpeg."
+  },
+  "getThem": {
+    "message": "Get them ($SIZE$ MB)",
+    "placeholders": {
+      "size": {
+        "content": "$1"
+      }
+    }
+  },
+  "getting": {
+    "message": "Getting them: $PERCENT$%",
+    "placeholders": {
+      "percent": {
+        "content": "$1"
+      }
+    }
+  },
+  "video": {
+    "message": "Video"
+  },
+  "audioOnly": {
+    "message": "Audio only"
+  },
+  "converted": {
+    "message": "$TYPE$ (converted)",
+    "placeholders": {
+      "type": {
+        "content": "$1"
+      }
+    }
+  },
+  "needsEngine": {
+    "message": "This site has more formats with Deno."
+  },
+  "getEngine": {
+    "message": "Get Deno"
+  },
+  "units": {
+    "message": "KB MB GB TB"
+  },
+  "starting": {
+    "message": "Starting…"
+  },
+  "started": {
+    "message": "Oxihaul is downloading it."
+  },
+  "noAnswer": {
+    "message": "Oxihaul doesn't answer."
+  }
+}

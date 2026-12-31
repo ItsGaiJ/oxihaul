@@ -7,6 +7,8 @@ const VERSION = 1;
 
 /** Longest wait for Oxihaul, which may have to start first. */
 const PATIENCE = 12_000;
+/** The same for the formats of a video, which come from a slow site. */
+const LONG_PATIENCE = 130_000;
 /** How long a click counts, for what the page said about it. */
 const RECENT = 5_000;
 
@@ -43,12 +45,16 @@ let skipUntil = 0;
 let named = { until: 0 };
 
 browser.runtime.onMessage.addListener((message, sender) => {
+  if (message.video) {
+    return askAboutVideo(message.video, sender);
+  }
   const until = Date.now() + RECENT;
   if (message.skip) {
     skipUntil = until;
   } else if (message.name) {
     named = { ...message, from: sender.url, until };
   }
+  return undefined;
 });
 
 browser.tabs.onCreated.addListener((tab) => {
@@ -177,13 +183,51 @@ function size(headers) {
 
 /** Resolves once Oxihaul has the download, and fails in every other case. */
 async function offer(download) {
+  const answer = await talk(download, PATIENCE);
+  if (answer.type !== "done") {
+    throw new Error(answer.message ?? "Oxihaul is closing");
+  }
+}
+
+/** Passes a request from the menu of a video on, and gives back the answer. */
+async function askAboutVideo(message, sender) {
+  const page = ({ url, media_url }) => ({
+    url,
+    media_url,
+    // Some players only work inside the page that they belong to.
+    referer: sender.frameId === 0 ? undefined : sender.tab?.url,
+  });
+  let request;
+  switch (message.type) {
+    case "list_formats":
+      request = { type: "list_formats", ...page(message) };
+      break;
+    case "start_media":
+      request = { type: "start_media", page: page(message.page), choice: message.choice };
+      break;
+    case "get_helpers":
+      request = { type: "get_helpers", start: message.start, engine: message.engine };
+      break;
+    default:
+      return undefined;
+  }
+  try {
+    return await talk(request, LONG_PATIENCE);
+  } catch (error) {
+    console.info(`No answer about a video: ${error.message}`);
+    return undefined;
+  }
+}
+
+/** Asks Oxihaul one thing. Fails if it doesn't answer in time. */
+async function talk(request, patience) {
   const port = browser.runtime.connectNative(BRIDGE);
   let timer;
   const stopped = new Promise((_, reject) => {
     port.onDisconnect.addListener(() =>
       reject(new Error(port.error?.message ?? "the bridge ended")),
     );
-    timer = setTimeout(() => reject(new Error("no answer in time")), PATIENCE);
+    timer = setTimeout(() => reject(new Error("no answer in time")), patience);
   });
   const ask = (message) => {
     const answer = new Promise((resolve) => {
@@ -201,13 +245,10 @@ async function offer(download) {
     if (hello.type !== "hello" || hello.version !== VERSION) {
       throw new Error(hello.message ?? "this version of Oxihaul doesn't fit");
     }
-    const answer = await ask(download);
-    if (answer.type !== "done") {
-      throw new Error(answer.message ?? "Oxihaul is closing");
-    }
+    return await ask(request);
   } finally {
     clearTimeout(timer);
-    // Tells Oxihaul to forget the download, if it is still working on it.
+    // Tells Oxihaul to forget a download, if it is still working on it.
     port.disconnect();
   }
 }

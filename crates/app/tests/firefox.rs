@@ -14,6 +14,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use oxihaul_engine::{Config, Download, Engine, Settings, State};
+use oxihaul_media::Helper;
 use oxihaul_protocol::{Answer, EXTENSION, Request, read, write};
 use oxihaul_test_server::{Behaviour, TestServer};
 use serde_json::{Value, json};
@@ -156,6 +157,27 @@ impl Firefox {
         self.ask("WebDriver:PerformActions", json!({"actions": actions}));
     }
 
+    /// Moves the mouse to a place in the page, and clicks there if asked to.
+    fn point(&mut self, x: i32, y: i32, click: bool) {
+        let mut steps = vec![json!({"type": "pointerMove", "x": x, "y": y, "duration": 50})];
+        if click {
+            steps.push(json!({"type": "pointerDown", "button": 0}));
+            steps.push(json!({"type": "pointerUp", "button": 0}));
+        }
+        let mouse = json!({"type": "pointer", "id": "mouse", "actions": steps});
+        self.ask("WebDriver:PerformActions", json!({"actions": [mouse]}));
+    }
+
+    /// Saves what the page looks like, if someone wants to see it.
+    fn picture(&mut self, name: &str) {
+        if let Some(folder) = env::var_os("OXIHAUL_TEST_PICTURES") {
+            let options = json!({"full": false, "hash": false});
+            let picture = self.ask("WebDriver:TakeScreenshot", options);
+            let file = Path::new(&folder).join(format!("{name}.base64"));
+            fs::write(file, picture["value"].as_str().unwrap()).unwrap();
+        }
+    }
+
     fn tabs(&mut self) -> usize {
         let tabs = self.ask("WebDriver:GetWindowHandles", json!({}));
         tabs.as_array().unwrap().len()
@@ -211,14 +233,7 @@ impl Setup {
 
         // The same extension, except for the name of the bridge.
         let original = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extension");
-        fs::create_dir_all(test.extension()).unwrap();
-        for entry in fs::read_dir(original).unwrap() {
-            let path = entry.unwrap().path();
-            let text = fs::read_to_string(&path).unwrap();
-            let text = text.replace("\"oxihaul\"", &format!("\"{BRIDGE}\""));
-            let name = path.file_name().unwrap();
-            fs::write(test.extension().join(name), text).unwrap();
-        }
+        copy_extension(&original, &test.extension());
         let app = Path::new(env!("CARGO_BIN_EXE_oxihaul"));
         let name = app.file_name().unwrap().to_str().unwrap();
         let bridge = app.with_file_name(name.replace("oxihaul", "oxihaul-bridge"));
@@ -279,6 +294,21 @@ impl Setup {
             // It holds this lock until its very end.
             let lock = fs::File::open(self.data_dir().join("app.lock")).unwrap();
             wait("Oxihaul to end", || lock.try_lock().ok());
+        }
+    }
+}
+
+fn copy_extension(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let path = entry.unwrap().path();
+        let target = to.join(path.file_name().unwrap());
+        if path.is_dir() {
+            copy_extension(&path, &target);
+        } else {
+            let text = fs::read_to_string(&path).unwrap();
+            let text = text.replace("\"oxihaul\"", &format!("\"{BRIDGE}\""));
+            fs::write(target, text).unwrap();
         }
     }
 }
@@ -527,6 +557,82 @@ async fn downloads_go_where_they_should() {
     assert!(test.app_runs(), "it closed together with Firefox");
     server.change("/slow", |file| file.speed = None);
     test.arrives("oxihaul", "slow.zip", &slow);
+}
+
+/// Points at a video, waits for the menu, and clicks in it. Nothing in the page
+/// can look into the menu, so this goes by its places on the screen. Set
+/// `OXIHAUL_TEST_PICTURES` to a folder to see them.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Firefox"]
+async fn the_button_on_a_video_downloads_it() {
+    let test = Setup::new().await;
+    let server = &test.server;
+    oxihaul_stand_in::install(&test.data_dir(), &[Helper::YtDlp, Helper::Ffmpeg]);
+    let link = |name: &str| server.url(name);
+    // The stand-in reads the same page that Firefox shows, so it's JSON inside
+    // and a page for the browser: the video comes from a frame around it.
+    let formats = json!({"title": "Clip", "duration": 10, "formats": [
+        {"format_id": "v", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 1080,
+         "fps": 60, "filesize": 3_000_000, "protocol": "https", "url": link("/v")},
+        {"format_id": "a", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 128,
+         "filesize": 100_000, "protocol": "https", "url": link("/a")},
+    ]});
+    let video = Behaviour::new(3_000_000);
+    server.add("/v", video.clone());
+    server.add("/a", Behaviour::new(100_000));
+    let media = server.add("/media", Behaviour::page(formats.to_string()));
+    let page = format!(
+        "<title>Page</title>
+         <meta http-equiv=Content-Security-Policy content=\"style-src 'nonce-a'\">
+         <style nonce=a>body {{ margin: 0; background: #888 }}
+         video {{ display: block; width: 640px; height: 400px; background: #345 }}</style>
+         <video src='{media}'></video>
+         <script>
+         seen = [];
+         for (const type of ['click', 'pointerdown', 'mousedown', 'keydown'])
+           addEventListener(type, () => seen.push(type), true);
+         </script>"
+    );
+    let page = server.add("/page", Behaviour::page(page));
+
+    let mut firefox = Firefox::start(&test);
+    let extension = json!({"path": test.extension(), "temporary": true});
+    firefox.ask("Addon:Install", extension);
+    firefox.go(&page);
+    // The button is at the top right of the video, and the menu under it.
+    let button = (640 - 8 - 14, 8 + 14);
+    firefox.point(300, 200, false);
+    sleep(Duration::from_millis(300));
+    firefox.picture("button");
+    let hosts = "return document.documentElement.lastElementChild.shadowRoot";
+    assert_eq!(
+        firefox.run(hosts),
+        Value::Null,
+        "the page can't look inside"
+    );
+    firefox.point(button.0, button.1, false);
+    wait("the formats", || {
+        (server.stats("/media").requests.iter())
+            .any(|request| !request.headers.contains_key("user-agent"))
+            .then_some(())
+    });
+    sleep(Duration::from_secs(2));
+    firefox.picture("menu");
+    // Clicks made by a script don't count.
+    firefox.run("document.documentElement.lastElementChild.click()");
+    assert!(test.downloads().await.is_empty());
+    // The first line under the title of the group.
+    firefox.point(560, 8 + 28 + 4 + 4 + 22 + 12, true);
+    let made = test.dir.path().join("oxihaul").join("Clip.mp4");
+    wait("the video", || made.exists().then_some(()));
+    firefox.picture("started");
+    let data = fs::read(&made).unwrap();
+    assert!(data[..3_000_000] == video.read(0, 3_000_000)[..]);
+    assert_eq!(data.len(), 3_100_000);
+    assert_eq!(test.downloads().await.len(), 1);
+    let files = fs::read_dir(made.parent().unwrap()).unwrap();
+    assert_eq!(files.count(), 1, "something else is left");
+    firefox.quit();
 }
 
 /// Set `OXIHAUL_TEST_LINK` to a file on a real site.

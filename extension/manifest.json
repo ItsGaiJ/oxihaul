@@ -2,7 +2,8 @@
   "manifest_version": 2,
   "name": "Oxihaul",
   "version": "0.1.0",
-  "description": "Hands downloads over to the Oxihaul download manager.",
+  "description": "__MSG_description__",
+  "default_locale": "en",
   "browser_specific_settings": {
     "gecko": {
       "id": "oxihaul@itsgaij",
@@ -22,6 +23,12 @@
       "js": ["links.js"],
       "all_frames": true,
       "run_at": "document_start"
+    },
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["video.js"],
+      "all_frames": true,
+      "run_at": "document_idle"
     }
   ]
 }
