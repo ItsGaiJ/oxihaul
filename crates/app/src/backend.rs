@@ -18,7 +18,7 @@ use oxihaul_engine::{
 use oxihaul_grabber::Url;
 use oxihaul_media::{Fetch, Helper, Media, Page};
 use oxihaul_protocol::{
-    Answer, BrowserDownload, Format, FormatKind, LinkScan, PageScan, VideoPage,
+    Answer, BrowserDownload, Format, FormatKind, LinkScan, PageScan, SiteChoice, VideoPage,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
@@ -69,6 +69,8 @@ pub enum Command {
     ListFormats(VideoPage, mpsc::Sender<Answer>),
     /// Downloads one of the formats from that list.
     StartMedia(VideoPage, String, mpsc::Sender<Answer>),
+    /// The browser asks what happens to downloads from a site, or changes it.
+    Site(SiteChoice, mpsc::Sender<Answer>),
     /// The browser wants the programs for video, or to know how far they are.
     AskHelpers {
         start: bool,
@@ -341,6 +343,30 @@ impl Backend {
                 Ok(()) => self.send_lists(|ui| ui.choose_site(0)).await,
                 Err(error) => show_problem(&error),
             },
+            Command::Site(choice, reply) => {
+                let SiteChoice { url, left } = choice;
+                let changed = match left {
+                    Some(left) => engine.leave_site(&url, left).await.map(Some),
+                    None => Ok(None),
+                };
+                if let Ok(Some(site)) = &changed {
+                    let site = site.clone();
+                    self.send_lists(move |ui| ui.show_changed_site(&site)).await;
+                }
+                let now = match changed {
+                    Ok(_) => engine.site_of(&url).await,
+                    Err(error) => Err(error),
+                };
+                let _ = reply.send(match now {
+                    Ok(rule) => Answer::Site {
+                        site: rule.site,
+                        left: rule.never_catch,
+                    },
+                    Err(error) => Answer::Failed {
+                        message: sentence(&error),
+                    },
+                });
+            }
             Command::SetCategory(id, category) => self.spawn(async move {
                 let changed = engine.set_category(id, category).await;
                 changed.map_err(|error| sentence(&error))?;
@@ -382,7 +408,7 @@ impl Backend {
                         Err(message) => {
                             tracing::info!("left a download to the browser: {message}");
                             let _ = events.send(Event::Changed);
-                            let _ = reply.send(Err(message));
+                            let _ = reply.send(Err(words::sentence(&message)));
                         }
                     }
                 });
@@ -966,8 +992,11 @@ fn usual_folder(settings: &Settings) -> Result<PathBuf, String> {
 async fn catch(engine: &Engine, download: BrowserDownload) -> Result<Caught, String> {
     // Before its server hears anything: some links work only once.
     let (name, said) = (&download.file_name, &download.disposition);
-    let left = engine.is_left_to_browser(&download.url, name.as_deref(), said.as_deref());
-    if left.await.map_err(|error| sentence(&error))? {
+    let shown = download.shown_url.as_deref();
+    let left = engine
+        .is_left_to_browser(&download.url, name.as_deref(), said.as_deref(), shown)
+        .await;
+    if !download.chosen && left.map_err(|error| sentence(&error))? {
         return Err("The settings leave this download to the browser.".into());
     }
     let settings = engine.settings().await.map_err(|error| sentence(&error))?;

@@ -103,6 +103,24 @@ fn passes_messages_both_ways() {
 }
 
 #[test]
+fn a_knock_starts_nothing() {
+    let (_dir, listener, mut bridge) = setup();
+    bridge.send(r#"{"type":"knock"}"#);
+    let (mut app, request) = next(&listener);
+    assert_eq!(request, Request::Knock);
+    write(&mut app, &Answer::Done).unwrap();
+    assert_eq!(bridge.answer(), Answer::Done);
+
+    // An empty folder: nobody listens there.
+    let dir = tempfile::tempdir().unwrap();
+    let program = Path::new(env!("CARGO_BIN_EXE_oxihaul-bridge"));
+    let mut bridge = Bridge::start(program, dir.path());
+    bridge.send(r#"{"type":"knock"}"#);
+    assert_eq!(bridge.answer(), Answer::Asleep);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
 fn an_app_that_hangs_up_means_no() {
     let (_dir, listener, mut bridge) = setup();
     bridge.send(DOWNLOAD);
@@ -124,7 +142,7 @@ fn the_app_notices_when_firefox_gives_up() {
 #[test]
 fn only_passes_on_what_browsers_may_ask() {
     let (_dir, listener, mut bridge) = setup();
-    for text in [r#"{"type":"quit"}"#, r#"{"type":"show"}"#] {
+    for text in [r#"{"type":"quit"}"#, r#"{"type":"close"}"#] {
         bridge.send(text);
         assert!(matches!(bridge.answer(), Answer::Failed { .. }), "{text}");
     }

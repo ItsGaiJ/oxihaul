@@ -1203,6 +1203,56 @@ async fn new_files_go_to_the_folder_of_their_category() {
 }
 
 #[tokio::test]
+async fn a_site_is_left_and_taken_again() {
+    let test = Setup::new().await;
+    let rules = async || {
+        let rules = test.engine.site_rules().await.unwrap();
+        let rules = rules.into_iter();
+        let rules = rules.map(|rule| (rule.site, rule.connections, rule.never_catch));
+        rules.collect::<Vec<_>>()
+    };
+    let state = async |url: &str| {
+        let rule = test.engine.site_of(url).await.unwrap();
+        (rule.site, rule.never_catch)
+    };
+    let leave = async |url: &str, left| test.engine.leave_site(url, left).await.unwrap();
+
+    let page = "https://www.a.test/page?x=1";
+    assert_eq!(state(page).await, ("a.test".into(), false));
+    assert!(rules().await.is_empty(), "asking changes nothing");
+    assert_eq!(leave(page, true).await, "a.test");
+    // The rule for the whole site is the one that decides, so it is the one that
+    // changes. Nothing is left of it.
+    let part = "http://files.a.test/";
+    assert_eq!(state(part).await, ("a.test".into(), true));
+    assert_eq!(leave(part, false).await, "a.test");
+    assert_eq!(rules().await, []);
+
+    // What else a rule says stays, also for a part of its site.
+    let limit = SiteRule {
+        site: "a.test".into(),
+        connections: Some(2),
+        never_catch: false,
+    };
+    test.engine.save_site_rule(limit).await.unwrap();
+    assert_eq!(leave(part, true).await, "files.a.test");
+    let both = [
+        ("a.test".into(), Some(2), false),
+        ("files.a.test".into(), Some(2), true),
+    ];
+    assert_eq!(rules().await, both);
+    assert_eq!(leave(page, true).await, "a.test");
+    assert_eq!(leave(part, false).await, "files.a.test");
+    assert_eq!(state(part).await, ("files.a.test".into(), false));
+    assert_eq!(state(page).await, ("a.test".into(), true));
+
+    for bad in ["about:blank", "file:///a", "nonsense"] {
+        assert!(test.engine.site_of(bad).await.is_err(), "{bad}");
+        assert!(test.engine.leave_site(bad, true).await.is_err(), "{bad}");
+    }
+}
+
+#[tokio::test]
 async fn some_downloads_stay_with_the_browser() {
     let test = Setup::new().await;
     let settings = Settings {
@@ -1233,8 +1283,18 @@ async fn some_downloads_stay_with_the_browser() {
             true,
         ),
     ] {
-        let answer = test.engine.is_left_to_browser(url, name, said).await;
+        let answer = test.engine.is_left_to_browser(url, name, said, None).await;
         assert_eq!(answer.unwrap(), left, "{url} {name:?} {said:?}");
+    }
+    // The page counts as well as the file. A page that isn't on the web doesn't.
+    for (page, left) in [
+        ("https://www.a.test/page", true),
+        ("http://good.a.test/", false),
+        ("about:blank", false),
+    ] {
+        let link = "http://b.test/a.zip";
+        let answer = test.engine.is_left_to_browser(link, None, None, Some(page));
+        assert_eq!(answer.await.unwrap(), left, "{page}");
     }
     let bad = SiteRule {
         site: "two words".into(),

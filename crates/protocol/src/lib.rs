@@ -37,6 +37,10 @@ pub enum Request {
     Suspend,
     /// Which version of these messages the app understands.
     Hello,
+    /// The same, but without starting the app for it.
+    Knock,
+    /// Whether downloads from a site stay with the browser, or a change of that.
+    Site(SiteChoice),
     /// Take over a download from the browser.
     AddDownload(BrowserDownload),
     /// What can be downloaded from a page with a video.
@@ -65,7 +69,10 @@ impl Request {
     pub fn is_for_browsers(&self) -> bool {
         matches!(
             self,
-            Self::Hello
+            Self::Show
+                | Self::Hello
+                | Self::Knock
+                | Self::Site(_)
                 | Self::AddDownload(_)
                 | Self::ListFormats(_)
                 | Self::StartMedia { .. }
@@ -93,12 +100,34 @@ pub struct BrowserDownload {
     pub disposition: Option<String>,
     /// How many bytes the server promised the browser.
     pub size: Option<u64>,
+    /// The page that the browser shows. Only for the rules: no server hears
+    /// about it.
+    pub shown_url: Option<String>,
+    /// Someone asked for exactly this file, so the rules don't count.
+    #[serde(default)]
+    pub chosen: bool,
 }
 
 /// Nothing in it may end up in a log.
 impl fmt::Debug for BrowserDownload {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("BrowserDownload")
+    }
+}
+
+/// What someone wants for the site of a page.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiteChoice {
+    pub url: String,
+    /// Whether its downloads stay with the browser. Without this, it's only a
+    /// question.
+    pub left: Option<bool>,
+}
+
+/// Nothing in it may end up in a log.
+impl fmt::Debug for SiteChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SiteChoice")
     }
 }
 
@@ -237,6 +266,14 @@ pub enum Answer {
     Hello {
         version: u32,
     },
+    /// The app isn't running, and nobody asked to start it.
+    Asleep,
+    /// The site that a rule is for, and whether its downloads stay with the
+    /// browser.
+    Site {
+        site: String,
+        left: bool,
+    },
     /// The app is about to end, so it no longer does anything else.
     Quitting,
     Failed {
@@ -301,7 +338,12 @@ mod tests {
         assert_eq!(download.url, "https://a.test/b");
         assert_eq!(download.cookies.as_deref(), Some("c=5ecret"));
         assert_eq!((download.size, download.page_url), (Some(7), None));
-        assert!(read(r#"{"type":"hello"}"#).is_for_browsers());
+        assert!(!download.chosen && download.shown_url.is_none());
+        for text in ["show", "hello", "knock"] {
+            assert!(read(&format!("{{\"type\":\"{text}\"}}")).is_for_browsers());
+        }
+        let site = read(r#"{"type":"site","url":"https://a.test/5ecret"}"#);
+        assert!(matches!(&site, Request::Site(site) if site.left.is_none()));
         let page = r#"{"url":"https://a.test/5ecret"}"#;
         let list = read(&format!(
             "{{\"type\":\"list_formats\",{}",
@@ -324,7 +366,7 @@ mod tests {
         assert_eq!(part.links[0].place, LinkPlace::Image);
         assert!(!format!("{part:?} {:?}", part.links).contains("5ecret"));
         let link = read(r#"{"type":"scan_link","url":"https://a.test/5ecret"}"#);
-        for request in [list, start, get, scan, link] {
+        for request in [list, start, get, scan, link, site] {
             assert!(request.is_for_browsers());
             assert!(!format!("{request:?}").contains("5ecret"));
         }

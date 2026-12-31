@@ -137,7 +137,7 @@ impl Instance {
 fn serve_one(mut stream: Stream, commands: &UnboundedSender<Command>) -> io::Result<()> {
     let answer = match read(&mut stream)? {
         // Neither needs the interface, so a busy window doesn't delay them.
-        Request::Hello => Answer::Hello { version: VERSION },
+        Request::Hello | Request::Knock => Answer::Hello { version: VERSION },
         Request::AddDownload(download) => return catch(stream, download, commands),
         Request::ListFormats(page) => wait(commands, |reply| Command::ListFormats(page, reply)),
         Request::StartMedia { page, choice } => {
@@ -148,6 +148,7 @@ fn serve_one(mut stream: Stream, commands: &UnboundedSender<Command>) -> io::Res
             engine,
             reply,
         }),
+        Request::Site(site) => wait(commands, |reply| Command::Site(site, reply)),
         Request::ScanPage(part) => wait(commands, |reply| Command::ScanPage(part, reply)),
         Request::ScanLink(link) => wait(commands, |reply| Command::ScanLink(link, reply)),
         request => answer(request),

@@ -401,22 +401,60 @@ impl Engine {
         self.0.store.remove_site_rule(site.to_owned()).await
     }
 
+    /// The rule that decides whether downloads from a page stay with the browser.
+    /// If there is none yet, this is what a new one would be.
+    pub async fn site_of(&self, url: &str) -> Result<SiteRule, Error> {
+        let rule = self.0.rule_for(&http::parse_link(url)?).await?;
+        let site = http::site(url).ok_or(Error::BadSite)?;
+        Ok(match rule {
+            Some(rule) if rule.never_catch || rule.site == site => rule,
+            // It's for a larger part of the site, so its other limits still count.
+            Some(rule) => SiteRule { site, ..rule },
+            None => SiteRule {
+                site,
+                ..SiteRule::default()
+            },
+        })
+    }
+
+    /// Leaves downloads from the site of a page to the browser, or takes them
+    /// again. Returns the site that the rule is for.
+    pub async fn leave_site(&self, url: &str, never_catch: bool) -> Result<String, Error> {
+        let rule = SiteRule {
+            never_catch,
+            ..self.site_of(url).await?
+        };
+        let others = self.0.store.site_rules().await?;
+        let mut others = others.iter().filter(|other| other.site != rule.site);
+        // It would say nothing any more, unless another one leaves the site too.
+        if !never_catch
+            && rule.connections.is_none()
+            && !others.any(|other| other.covers(&rule.site))
+        {
+            self.remove_site_rule(&rule.site).await?;
+            return Ok(rule.site);
+        }
+        Ok(self.save_site_rule(rule).await?.site)
+    }
+
     /// Whether the user wants this file to stay with the browser.
-    /// `content_disposition` is what the server said about it.
+    /// `content_disposition` is what the server said about it, and `shown` is the
+    /// page it was found on.
     pub async fn is_left_to_browser(
         &self,
         url: &str,
         name: Option<&str>,
         content_disposition: Option<&str>,
+        shown: Option<&str>,
     ) -> Result<bool, Error> {
         let url = http::parse_link(url)?;
-        if self
-            .0
-            .rule_for(&url)
-            .await?
-            .is_some_and(|rule| rule.never_catch)
-        {
-            return Ok(true);
+        // Many sites keep their files on another one.
+        let shown = shown.and_then(|page| http::parse_link(page).ok());
+        for one in [Some(&url), shown.as_ref()].into_iter().flatten() {
+            let rule = self.0.rule_for(one).await?;
+            if rule.is_some_and(|rule| rule.never_catch) {
+                return Ok(true);
+            }
         }
         let types = self.0.store.settings().await?.left_types;
         let name = match name {

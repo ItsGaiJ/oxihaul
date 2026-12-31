@@ -565,6 +565,9 @@ msgstr "La connexion s'est fermée trop tôt."
 msgid "The server can't continue this file any more."
 msgstr "Le serveur ne sait plus continuer ce fichier."
 
+msgid "The server didn't answer well at once."
+msgstr "Le serveur n'a pas bien répondu du premier coup."
+
 msgid "The server didn't answer in time."
 msgstr "Le serveur n'a pas répondu à temps."
 

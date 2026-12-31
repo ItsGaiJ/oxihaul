@@ -12,7 +12,7 @@ use oxihaul_engine::{Config, Engine, Settings, SiteRule, State};
 use oxihaul_media::Helper;
 use oxihaul_platform::{PretendBrowser, Stream};
 use oxihaul_protocol::{
-    Answer, BrowserDownload, FormatKind, Request, VERSION, VideoPage, read, write,
+    Answer, BrowserDownload, FormatKind, Request, SiteChoice, VERSION, VideoPage, read, write,
 };
 use oxihaul_test_server::{Behaviour, TestServer};
 use tempfile::TempDir;
@@ -136,6 +136,8 @@ fn download(url: String, size: Option<u64>) -> Request {
         file_name: None,
         disposition: None,
         size,
+        shown_url: None,
+        chosen: false,
     })
 }
 
@@ -230,6 +232,48 @@ async fn the_settings_decide_what_stays_with_the_browser() {
     test.engine.save_site_rule(rule).await.unwrap();
     assert_eq!(test.ask(&request), Answer::Done);
     test.wait_until_done().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_extension_changes_the_rule_for_a_site() {
+    let test = Setup::with_app().await;
+    let page = "http://www.a.test/page";
+    let ask = |left| {
+        let url = page.into();
+        test.ask(&Request::Site(SiteChoice { url, left }))
+    };
+    let answer = |left| Answer::Site {
+        site: "a.test".into(),
+        left,
+    };
+    assert_eq!(test.ask(&Request::Knock), test.ask(&Request::Hello));
+    assert_eq!(ask(None), answer(false));
+    assert_eq!(ask(Some(true)), answer(true));
+    assert_eq!(ask(None), answer(true));
+    assert_eq!(test.engine.site_rules().await.unwrap().len(), 1);
+
+    // The file is on another site than its page.
+    let link = test.server.add("/a", Behaviour::new(1000));
+    let mut request = download(link, Some(1000));
+    let set = |request: &mut Request, chosen| {
+        if let Request::AddDownload(download) = request {
+            download.shown_url = Some(page.into());
+            download.chosen = chosen;
+        }
+    };
+    set(&mut request, false);
+    assert!(matches!(test.ask(&request), Answer::Failed { .. }));
+    assert_eq!(test.server.stats("/a").requests.len(), 0);
+    // Someone chose Oxihaul for this one.
+    set(&mut request, true);
+    assert_eq!(test.ask(&request), Answer::Done);
+    test.wait_until_done().await;
+
+    assert_eq!(ask(Some(false)), answer(false));
+    assert!(test.engine.site_rules().await.unwrap().is_empty());
+    let url = "about:blank".into();
+    let nowhere = Request::Site(SiteChoice { url, left: None });
+    assert!(matches!(test.ask(&nowhere), Answer::Failed { .. }));
 }
 
 #[tokio::test(flavor = "multi_thread")]

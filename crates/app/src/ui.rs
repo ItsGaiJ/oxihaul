@@ -322,6 +322,8 @@ impl Ui {
             }
             // Answered without the interface.
             Request::Hello
+            | Request::Knock
+            | Request::Site(_)
             | Request::AddDownload(_)
             | Request::ListFormats(_)
             | Request::StartMedia { .. }
@@ -1257,9 +1259,22 @@ impl Ui {
             main.set_site_left(rule.never_catch);
             main.set_site_changed(false);
             main.set_problem(SharedString::new());
-            let names = lists.sites.iter();
-            let names = names.map(|one| choice(one.site.clone(), one.site == rule.site));
-            main.set_sites(model(names.collect()));
+            main.set_sites(site_names(&lists.sites, &rule.site));
+        }
+    }
+
+    /// Shows a rule that was changed in the browser. What someone is typing for
+    /// another site stays.
+    pub fn show_changed_site(&self, changed: &str) {
+        let chosen = match &*self.settings_window.borrow() {
+            Some(open) => open.site.borrow().clone().unwrap_or_default(),
+            None => return,
+        };
+        if chosen == changed {
+            self.choose_site_with(changed);
+        } else if let Some(open) = &*self.settings_window.borrow() {
+            let names = site_names(&self.lists.borrow().sites, &chosen);
+            open.main.set_sites(names);
         }
     }
 
@@ -2071,6 +2086,12 @@ fn choice(title: String, chosen: bool) -> Choice {
 
 fn model<T: Clone + 'static>(list: Vec<T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(list))
+}
+
+fn site_names(rules: &[SiteRule], chosen: &str) -> ModelRc<Choice> {
+    let names = rules.iter();
+    let names = names.map(|rule| choice(rule.site.clone(), rule.site == chosen));
+    model(names.collect())
 }
 
 /// An index for Slint, where -1 stands for none.

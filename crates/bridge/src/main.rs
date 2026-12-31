@@ -58,16 +58,18 @@ fn pass(request: Request) -> io::Result<Answer> {
         Some(folder) => PathBuf::from(folder),
         None => oxihaul_platform::data_dir().map_err(io::Error::other)?,
     };
-    let mut app = reach(&data_dir)?;
+    let mut app = match (&request, oxihaul_platform::connect(&data_dir)) {
+        (_, Ok(app)) => app,
+        // Looking at the extension's settings is no reason to start the app.
+        (Request::Knock, Err(_)) => return Ok(Answer::Asleep),
+        _ => reach(&data_dir)?,
+    };
     write(&mut app, &request)?;
     read(&mut app)
 }
 
-/// Connects to the app, after starting it if it isn't running.
+/// Starts the app and connects to it.
 fn reach(data_dir: &Path) -> io::Result<Stream> {
-    if let Ok(app) = oxihaul_platform::connect(data_dir) {
-        return Ok(app);
-    }
     let program = oxihaul_platform::sibling("oxihaul")?;
     oxihaul_platform::start_detached(&program, &["--tray"])?;
     let give_up = Instant::now() + PATIENCE;
