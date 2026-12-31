@@ -36,7 +36,8 @@ use limiter::Limiter;
 use lock::Lock;
 use store::Store;
 
-pub const DEFAULT_CONNECTIONS: u32 = 8;
+/// Many servers allow fewer. Then a download goes on with as many as it gets.
+pub const DEFAULT_CONNECTIONS: u32 = 16;
 pub const MAX_CONNECTIONS: u32 = 32;
 
 /// How long to wait for a download to stop, or for its lock.

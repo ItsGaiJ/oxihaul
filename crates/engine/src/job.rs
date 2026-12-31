@@ -37,6 +37,8 @@ use crate::{
 const BUFFER: usize = 256 * 1024;
 /// Write at least this often, so slow downloads don't lose much in a crash.
 const WRITE_EVERY: Duration = Duration::from_millis(500);
+/// By then, a server knows that a connection is closed.
+const SERVER_NOTICES: Duration = Duration::from_secs(1);
 /// How often progress is shown.
 const SHOW_EVERY: Duration = Duration::from_millis(250);
 
@@ -505,7 +507,8 @@ impl Job {
         }
     }
 
-    async fn most_connections(&self, url: &Url) -> Result<usize, Ended> {
+    /// `usual` counts if neither the user nor a rule for the site says otherwise.
+    async fn most_connections(&self, url: &Url, usual: u32) -> Result<usize, Ended> {
         if !self.download.resumable {
             return Ok(1);
         }
@@ -515,9 +518,7 @@ impl Job {
             Some(wanted) => wanted,
             None => {
                 let settings = self.inner.store.settings().await?;
-                settings
-                    .connections
-                    .unwrap_or(self.inner.config.connections)
+                settings.connections.unwrap_or(usual)
             }
         };
         let most = wanted.min(for_site.unwrap_or(MAX_CONNECTIONS));
@@ -537,7 +538,10 @@ impl Job {
         let url = first
             .as_ref()
             .map_or(original.clone(), |(response, _)| response.url().clone());
-        let mut most = self.most_connections(&original).await?;
+        let usual = self.inner.config.connections;
+        let wanted = self.most_connections(&original, usual).await?;
+        // Goes down to what the server allows.
+        let mut most = wanted;
         let (stop, stopped) = watch::channel(false);
         let resumable = self.download.resumable;
         let shared = Arc::new(Shared {
@@ -572,6 +576,8 @@ impl Job {
         show.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut next_save = Instant::now() + config.save_every;
         let mut not_before = Instant::now();
+        // When a connection last closed as it should.
+        let mut closed: Option<Instant> = None;
         let ended = loop {
             if workers.is_empty() && shared.lock().complete() {
                 break Ok(());
@@ -616,10 +622,43 @@ impl Job {
             };
 
             let (message, wait) = match exit {
-                Exit::Finished => continue,
-                Exit::Retry(message) => (message, None),
+                Exit::Finished => {
+                    closed = Some(Instant::now());
+                    continue;
+                }
+                Exit::Refused(_) | Exit::Busy { .. } if !workers.is_empty() => {
+                    // Others may get through, so this one was too many. The
+                    // download only fails with the last one.
+                    let wait = match exit {
+                        Exit::Busy { wait, .. } => wait,
+                        _ => None,
+                    };
+                    if closed.is_some_and(|closed| closed.elapsed() < SERVER_NOTICES) {
+                        // The server may still count the one that just closed.
+                        not_before = not_before.max(Instant::now() + SERVER_NOTICES);
+                    } else {
+                        most = workers.len();
+                    }
+                    if let Some(wait) = wait {
+                        not_before = not_before.max(Instant::now() + wait);
+                    }
+                    continue;
+                }
+                Exit::Retry(message) | Exit::Refused(message) => {
+                    if workers.is_empty() {
+                        // None gets through. That is more likely the network than
+                        // the server's limit.
+                        most = wanted;
+                    }
+                    if resumable && Instant::now() < not_before {
+                        // When the network fails, all connections break at once.
+                        // That is one failure, and the wait for it has begun.
+                        continue;
+                    }
+                    (message, None)
+                }
                 Exit::Busy { message, wait } => {
-                    most = workers.len().max(1);
+                    most = 1;
                     (message, wait)
                 }
                 Exit::Expired(message) => {
@@ -937,6 +976,8 @@ enum Exit {
     Finished,
     Stopped,
     Retry(String),
+    /// The server didn't even answer, or not in a useful way.
+    Refused(String),
     Busy {
         message: String,
         wait: Option<Duration>,
@@ -1057,7 +1098,7 @@ impl Shared {
         let answer = http::ask(&self.inner.client, question, limit)
             .await
             .map_err(|refusal| match refusal {
-                Refusal::Temporary(message) => Exit::Retry(message),
+                Refusal::Temporary(message) => Exit::Refused(message),
                 Refusal::Busy { message, wait } => Exit::Busy { message, wait },
                 Refusal::Expired(message) => Exit::Expired(message),
                 Refusal::Final(message) => Exit::Final(message),

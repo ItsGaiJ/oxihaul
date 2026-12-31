@@ -21,6 +21,9 @@ use crate::{Problem, State, http, names};
 
 /// How often to look for a changed speed limit.
 const LOOK_EVERY: Duration = Duration::from_millis(500);
+/// Connections, unless someone asks for more. yt-dlp doesn't use fewer by itself
+/// when a site refuses them.
+const MOST_FOR_MEDIA: u32 = 8;
 
 impl Job {
     pub(super) async fn make(
@@ -109,7 +112,9 @@ impl Job {
     ) -> Result<PathBuf, Ended> {
         let config = self.inner.config.clone();
         let url = http::parse_link(&self.download.url)?;
-        let connections = self.most_connections(&url).await?;
+        let connections = self
+            .most_connections(&url, config.connections.min(MOST_FOR_MEDIA))
+            .await?;
         let mut patience = Patience {
             failures: 0,
             written: 0,

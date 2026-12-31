@@ -63,7 +63,7 @@ impl Setup {
     /// Downloads part of a slow file and pauses.
     async fn partial(&self, path: &str, file: &Behaviour) -> Id {
         let slow = Behaviour {
-            speed: Some(MB / 2),
+            speed: Some(MB / 4),
             ..file.clone()
         };
         let running = self.begin(self.new_download(path, &slow)).await;
@@ -160,7 +160,7 @@ async fn several_connections() {
     assert!(start.elapsed() < Duration::from_secs(9));
     let stats = test.server.stats("/a.bin");
     assert!(
-        (6..=8).contains(&stats.most_active),
+        (10..=16).contains(&stats.most_active),
         "{}",
         stats.most_active
     );
@@ -266,6 +266,26 @@ async fn dropped_connections_without_ranges_begin_again() {
 }
 
 #[tokio::test]
+async fn connections_that_break_together_are_one_failure() {
+    let test = Setup::with(|config| {
+        config.attempts = 3;
+        config.retry_delay = Duration::from_millis(300);
+    })
+    .await;
+    let file = Behaviour {
+        speed: Some(MB / 4),
+        drop_after: Some(300_000),
+        drops_left: 16,
+        ..Behaviour::new(10 * MB)
+    };
+    let (_, done) = test.get("/a.bin", &file).await;
+    assert_done(&done);
+    test.check("a.bin", &file);
+    // They really broke, and all of them.
+    assert!(test.server.stats("/a.bin").requests.len() >= 32);
+}
+
+#[tokio::test]
 async fn busy_servers_get_fewer_connections() {
     let test = Setup::new().await;
     for (path, status) in [("/a.bin", 429), ("/b.bin", 503)] {
@@ -281,6 +301,31 @@ async fn busy_servers_get_fewer_connections() {
         let stats = test.server.stats(path);
         let refused = stats.requests.iter().filter(|r| r.status == status);
         assert!((1..=8).contains(&refused.count()));
+    }
+}
+
+#[tokio::test]
+async fn a_server_that_allows_few_connections_gets_few() {
+    // More are refused at once than failures would end a download.
+    let test = Setup::with(|config| {
+        config.connections = 32;
+        config.attempts = 3;
+    })
+    .await;
+    for (path, hangs_up) in [("/a.bin", false), ("/b.bin", true)] {
+        let file = Behaviour {
+            max_connections: Some(2),
+            hangs_up,
+            speed: Some(8 * MB),
+            ..Behaviour::new(40 * MB)
+        };
+        let (_, done) = test.get(path, &file).await;
+        assert_done(&done);
+        test.check(&path[1..], &file);
+        let stats = test.server.stats(path);
+        let refused = |one: &&oxihaul_test_server::Request| one.status != 206;
+        let refused = stats.requests.iter().filter(refused).count();
+        assert!((1..=40).contains(&refused), "{path}: {refused} refused");
     }
 }
 
@@ -412,7 +457,7 @@ async fn changed_files_wait_for_permission() {
 async fn files_that_change_during_the_download_are_never_mixed() {
     let test = Setup::new().await;
     let file = Behaviour {
-        speed: Some(MB / 2),
+        speed: Some(MB / 4),
         drop_after: Some(300_000),
         ..Behaviour::new(10 * MB)
     };
@@ -819,7 +864,7 @@ async fn another_process_can_pause_and_see_downloads() {
     let test = Setup::new().await;
     let other = Engine::open(test.config.clone()).unwrap();
     let file = Behaviour {
-        speed: Some(MB / 2),
+        speed: Some(MB / 4),
         ..Behaviour::new(30 * MB)
     };
     let running = test.begin(test.new_download("/a.bin", &file)).await;
@@ -844,7 +889,7 @@ async fn removing_deletes_unfinished_files_only() {
     let test = Setup::new().await;
     let file = Behaviour::new(10 * MB);
     let slow = Behaviour {
-        speed: Some(MB / 2),
+        speed: Some(MB / 4),
         ..file.clone()
     };
     let running = test.begin(test.new_download("/slow.bin", &slow)).await;

@@ -62,6 +62,8 @@ pub struct Behaviour {
     pub redirect: Option<String>,
     /// Answer `405` to `HEAD`, as some servers do.
     pub refuses_head: bool,
+    /// Close the connection without a word where `busy_status` would be the answer.
+    pub hangs_up: bool,
     /// Accept the request, then never answer.
     pub silent: bool,
 }
@@ -93,6 +95,7 @@ impl Behaviour {
             hide_total: false,
             redirect: None,
             refuses_head: false,
+            hangs_up: false,
             silent: false,
         }
     }
@@ -371,7 +374,8 @@ fn plan(entry: &mut Entry, method: &str, headers: &HashMap<String, String>) -> P
             Some(value) => format!("Retry-After: {value}\r\n"),
             None => String::new(),
         };
-        return empty(file.busy_status, wait);
+        let status = if file.hangs_up { 0 } else { file.busy_status };
+        return empty(status, wait);
     }
 
     let claimed = file.claimed_size.unwrap_or(file.size);
@@ -462,6 +466,9 @@ async fn answer(stream: &mut TcpStream, files: &Files, asked: Asked) -> io::Resu
         stream.write_all(reply).await?;
         return Ok(true);
     };
+    if plan.status == 0 {
+        return Ok(false);
+    }
     if silent {
         // Wait for the client to give up.
         let _ = stream.read(&mut [0; 1]).await;
