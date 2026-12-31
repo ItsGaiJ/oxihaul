@@ -3,7 +3,7 @@
 // The small windows that open on top of the main one.
 
 import { Appearance, Theme, Tone } from "theme.slint";
-import { Choice, Update } from "types.slint";
+import { Choice, Program, Update } from "types.slint";
 import { Button, Check, Field, FolderBox, Icons, Names, Picker, Segmented, Stepper, TitleButton } from "controls.slint";
 
 // As large as its content, with a title line that moves it.
@@ -311,6 +311,13 @@ export component SettingsWindow inherits SmallWindow {
     in-out property <bool> site-left;
     in-out property <bool> site-changed;
 
+    // yt-dlp, FFmpeg and Deno.
+    in property <[Program]> programs;
+    // How many percent of one of them are here, or -1.
+    in property <int> getting: -1;
+    // Whether one of them was just brought up to date.
+    in property <bool> got;
+
     in property <string> version;
     in property <Update> update;
     in property <string> newer;
@@ -342,6 +349,7 @@ export component SettingsWindow inherits SmallWindow {
     callback add-site;
     callback save-site;
     callback remove-site;
+    callback get-program(int);
     callback check-update;
     callback install-update;
     callback open-news;
@@ -352,8 +360,9 @@ export component SettingsWindow inherits SmallWindow {
     HorizontalLayout {
         alignment: center;
         Segmented {
-            options: [@tr("General"), @tr("Connections"), @tr("Categories"), @tr("Sites"), @tr("About")];
+            options: [@tr("General"), @tr("Connections"), @tr("Categories"), @tr("Sites"), @tr("Video"), @tr("About")];
             current: root.tab;
+            tight: true;
             selected(index) => {
                 root.problem = "";
                 root.tab = index;
@@ -693,6 +702,47 @@ export component SettingsWindow inherits SmallWindow {
         }
 
         if root.tab == 4: VerticalLayout {
+            alignment: start;
+            spacing: 8px;
+            for program[index] in root.programs: HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    Text {
+                        text: (index == 0 ? "yt-dlp" : index == 1 ? "FFmpeg" : "Deno") + (program.version == "" ? "" : " " + program.version);
+                        color: Theme.text;
+                        overflow: elide;
+                    }
+
+                    Hint {
+                        text: !program.here && !program.available ? @tr("Not available for this system. Install it yourself to use it.")
+                            : program.here && !program.own ? @tr("Uses the one that you installed.")
+                            : index == 0 ? @tr("Finds and downloads videos.")
+                            : index == 1 ? @tr("Joins and converts video and sound.")
+                            : @tr("Finds more formats on YouTube. Optional.");
+                    }
+                }
+
+                if program.available: VerticalLayout {
+                    alignment: center;
+                    Button {
+                        text: program.own ? @tr("Update") : @tr("Get");
+                        enabled: root.getting < 0;
+                        clicked => {
+                            root.get-program(index);
+                        }
+                    }
+                }
+            }
+
+            Hint {
+                text: root.getting >= 0 ? @tr("Downloading: {}%", root.getting)
+                    : root.got ? @tr("You have the newest version.")
+                    : @tr("These free programs come from their own projects. Update them if a site stops working.");
+            }
+        }
+
+        if root.tab == 5: VerticalLayout {
             spacing: 8px;
             HorizontalLayout {
                 spacing: 10px;

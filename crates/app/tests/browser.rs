@@ -9,8 +9,11 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use oxihaul_engine::{Config, Engine, Settings, SiteRule, State};
+use oxihaul_media::Helper;
 use oxihaul_platform::{PretendBrowser, Stream};
-use oxihaul_protocol::{Answer, BrowserDownload, Request, VERSION, read, write};
+use oxihaul_protocol::{
+    Answer, BrowserDownload, FormatKind, Request, VERSION, VideoPage, read, write,
+};
 use oxihaul_test_server::{Behaviour, TestServer};
 use tempfile::TempDir;
 
@@ -343,4 +346,169 @@ async fn the_bridge_starts_an_app_that_outlives_the_browser() {
     println!("a second download took {:?}", start.elapsed());
     drop(input);
     child.wait().unwrap();
+}
+
+fn video_page(test: &Setup) -> VideoPage {
+    let link = |name: &str| test.server.url(name);
+    let page = serde_json::json!({"title": "Clip", "duration": 10, "formats": [
+        {"format_id": "v", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 720,
+         "filesize": 300_000, "protocol": "https", "url": link("/v")},
+        {"format_id": "a", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 128,
+         "filesize": 100_000, "protocol": "https", "url": link("/a")},
+    ]});
+    test.server.add("/v", Behaviour::new(300_000));
+    test.server.add("/a", Behaviour::new(100_000));
+    VideoPage {
+        url: test.server.add("/watch", Behaviour::page(page.to_string())),
+        referer: Some("http://a.test/around".into()),
+        media_url: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_video_is_chosen_from_a_list() {
+    let test = Setup::new().await;
+    oxihaul_stand_in::install(&test.data_dir(), &[Helper::YtDlp, Helper::Ffmpeg]);
+    test.start_app();
+    let page = video_page(&test);
+    let answer = test.ask(&Request::ListFormats(page.clone()));
+    let Answer::Formats { formats, .. } = answer else {
+        panic!("{answer:?}");
+    };
+    let ids: Vec<_> = formats.iter().map(|format| format.id.as_str()).collect();
+    assert_eq!(ids, ["video-720-mp4", "audio-m4a", "mp3"]);
+    assert_eq!(
+        (formats[0].height, formats[0].size),
+        (Some(720), Some(400_000))
+    );
+
+    let start = |choice: &str| Request::StartMedia {
+        page: page.clone(),
+        choice: choice.into(),
+    };
+    let answer = test.ask(&start("video-9999-mp4"));
+    assert!(matches!(answer, Answer::Failed { .. }), "{answer:?}");
+    assert!(test.is_empty().await);
+    assert_eq!(test.ask(&start("audio-m4a")), Answer::Done);
+    test.wait_until_done().await;
+    let sound = Behaviour::new(100_000).read(0, 100_000);
+    assert!(fs::read(test.file("Clip.m4a")).unwrap() == sound);
+    let download = test.engine.list().await.unwrap().remove(0);
+    assert_eq!(download.page_url.as_deref(), Some("http://a.test/around"));
+
+    let nothing = VideoPage {
+        url: test.server.add("/text", Behaviour::page("<p>")),
+        ..page
+    };
+    let answer = test.ask(&Request::ListFormats(nothing));
+    assert!(matches!(answer, Answer::Failed { .. }), "{answer:?}");
+}
+
+/// Nothing is downloaded before the user agrees to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_programs_for_video_come_only_when_asked() {
+    let test = Setup::with_app().await;
+    let page = video_page(&test);
+    let answer = test.ask(&Request::ListFormats(page));
+    // On other systems, installed ones could take their place.
+    if let Answer::NeedsHelpers { megabytes } = answer {
+        assert!((20..300).contains(&megabytes));
+        assert!(!test.data_dir().join("helpers").exists());
+    } else {
+        assert!(matches!(
+            answer,
+            Answer::Formats { .. } | Answer::Failed { .. }
+        ));
+    }
+    let look = Request::GetHelpers {
+        start: false,
+        engine: false,
+    };
+    assert_eq!(test.ask(&look), Answer::Done);
+}
+
+/// Gets the real programs and downloads a real video. Set `OXIHAUL_TEST_VIDEO`
+/// to the link of a page with one that may be downloaded freely.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the internet, and downloads about 150 MB"]
+async fn a_video_from_a_real_site() {
+    let url = std::env::var("OXIHAUL_TEST_VIDEO").expect("set OXIHAUL_TEST_VIDEO");
+    let test = Setup::with_app().await;
+    let page = VideoPage {
+        url,
+        referer: None,
+        media_url: None,
+    };
+    let start = Instant::now();
+    let mut answer = test.ask(&Request::ListFormats(page.clone()));
+    println!("{answer:?}");
+    if matches!(answer, Answer::NeedsHelpers { .. }) {
+        let mut get = Request::GetHelpers {
+            start: true,
+            engine: false,
+        };
+        loop {
+            match test.ask(&get) {
+                Answer::Getting { percent } => print!("{percent}% "),
+                Answer::Done => break,
+                other => panic!("{other:?}"),
+            }
+            get = Request::GetHelpers {
+                start: false,
+                engine: false,
+            };
+            sleep(Duration::from_secs(1));
+        }
+        println!("programs after {:?}", start.elapsed());
+        answer = test.ask(&Request::ListFormats(page.clone()));
+    }
+    let Answer::Formats { formats, .. } = answer else {
+        panic!("{answer:?}");
+    };
+    for format in &formats {
+        println!("{format:?}");
+    }
+
+    // The smallest video, the original sound and an MP3.
+    let mut videos = formats.iter().filter(|one| one.kind == FormatKind::Video);
+    let sounds = formats.iter().filter(|one| one.kind != FormatKind::Video);
+    let chosen: Vec<_> = videos.next_back().into_iter().chain(sounds).collect();
+    for format in &chosen {
+        let request = Request::StartMedia {
+            page: page.clone(),
+            choice: format.id.clone(),
+        };
+        assert_eq!(test.ask(&request), Answer::Done, "{format:?}");
+    }
+    let give_up = Instant::now() + Duration::from_secs(600);
+    let done = loop {
+        let downloads = test.engine.list().await.unwrap();
+        if downloads.iter().all(|one| !one.state.is_active()) {
+            break downloads;
+        }
+        assert!(Instant::now() < give_up, "{downloads:?}");
+        sleep(Duration::from_millis(500));
+    };
+    assert_eq!(done.len(), chosen.len());
+    let ffmpeg = test.engine.media().helpers().find(Helper::Ffmpeg).unwrap();
+    for (download, format) in done.iter().zip(&chosen) {
+        assert_eq!(download.state, State::Done, "{download:?}");
+        let file = download.path().unwrap();
+        println!("{file:?}: {:?} bytes", download.size);
+        // Plays all of it, without showing it.
+        let mut command = Command::new(&ffmpeg.program);
+        command.args(["-v", "error", "-xerror", "-i"]).arg(&file);
+        if format.kind == FormatKind::Video {
+            command.args(["-map", "0:v"]);
+        } else {
+            command.args(["-map", "0:a"]);
+        }
+        let output = command.args(["-f", "null", "-"]).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        if let Some(folder) = std::env::var_os("OXIHAUL_TEST_COPY") {
+            fs::copy(&file, Path::new(&folder).join(file.file_name().unwrap())).unwrap();
+        }
+    }
+    let files = fs::read_dir(test.dir.path().join("files")).unwrap();
+    assert_eq!(files.count(), done.len(), "something else is left");
 }

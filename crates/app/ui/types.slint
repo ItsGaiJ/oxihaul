@@ -33,6 +33,16 @@ export struct Row {
 // What is known about a newer version.
 export enum Update { unknown, checking, newest, none-yet, available, loading, installing, failed }
 
+// One of the programs that download videos.
+export struct Program {
+    here: bool,
+    // Whether Oxihaul downloaded it, instead of the user.
+    own: bool,
+    version: string,
+    // Whether there is an official version for this system.
+    available: bool,
+}
+
 // One of several things to pick from.
 export struct Choice {
     title: string,

@@ -268,9 +268,10 @@ export component Check inherits Rectangle {
 component Segment inherits Rectangle {
     in property <string> text;
     in property <bool> active;
+    in property <length> side;
     callback clicked;
 
-    min-width: label.preferred-width + 20px;
+    min-width: label.preferred-width + 2 * root.side;
     border-radius: Theme.radius - 2px;
     border-width: root.active ? 1px : 0px;
     border-color: Theme.border-control;
@@ -308,6 +309,8 @@ export component Segmented inherits Rectangle {
     in property <[string]> options;
     // Whoever uses it changes this when asked to.
     in property <int> current;
+    // For many choices in little space.
+    in property <bool> tight;
     callback selected(int);
 
     height: Theme.control-height;
@@ -323,6 +326,7 @@ export component Segmented inherits Rectangle {
         for option[index] in root.options: Segment {
             text: option;
             active: index == root.current;
+            side: root.tight ? 6px : 10px;
             clicked => {
                 root.selected(index);
             }

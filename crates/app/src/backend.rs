@@ -15,7 +15,8 @@ use oxihaul_engine::{
     Category, Cookies, Download, Engine, Error, Id, NewDownload, Problem, Progress, Running,
     Settings, SiteRule, Sort, State,
 };
-use oxihaul_protocol::BrowserDownload;
+use oxihaul_media::{Fetch, Helper, Media, Page};
+use oxihaul_protocol::{Answer, BrowserDownload, Format, FormatKind, VideoPage};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout};
@@ -48,6 +49,20 @@ pub enum Command {
     /// Takes over a download from the browser, if the server agrees. The answer
     /// must be followed by one of the next two.
     Catch(BrowserDownload, mpsc::Sender<Result<Id, String>>),
+    /// Finds out what a page with a video offers.
+    ListFormats(VideoPage, mpsc::Sender<Answer>),
+    /// Downloads one of the formats from that list.
+    StartMedia(VideoPage, String, mpsc::Sender<Answer>),
+    /// The browser wants the programs for video, or to know how far they are.
+    AskHelpers {
+        start: bool,
+        engine: bool,
+        reply: mpsc::Sender<Answer>,
+    },
+    /// The settings show the programs for video.
+    ShowHelpers,
+    /// Gets the newest version of one of them.
+    GetHelper(Helper),
     /// The browser knows that its download is here now.
     Keep(Id),
     /// The user wants a download from the browser, and its file in this folder.
@@ -114,6 +129,8 @@ enum Event {
     /// A download from the browser works, and this is where to say so.
     Caught(Caught, mpsc::Sender<Result<Id, String>>),
     Started(Running),
+    /// The same, for a video that was chosen in the browser.
+    FromVideo(Running),
     Ended(Id, Progress),
     /// Something waits in the queue.
     Queued,
@@ -169,6 +186,8 @@ pub async fn run(
     notifications: bool,
 ) {
     engine.set_speed_limit(settings.speed_limit);
+    engine.media().helpers().clean_up();
+    tokio::spawn(follow_helpers(engine.media().clone()));
     let (sender, mut events) = unbounded_channel();
     let mut backend = Backend {
         engine,
@@ -335,6 +354,37 @@ impl Backend {
                     }
                 });
             }
+            Command::ListFormats(page, reply) => {
+                let media = engine.media().clone();
+                tokio::spawn(async move { reply.send(list_formats(&media, page).await) });
+            }
+            Command::StartMedia(page, choice, reply) => {
+                let events = self.events.clone();
+                tokio::spawn(async move {
+                    let answer = match start_media(&engine, page, &choice).await {
+                        Ok(running) => {
+                            let _ = events.send(Event::Added(running.id));
+                            let _ = events.send(Event::FromVideo(running));
+                            Answer::Done
+                        }
+                        Err(message) => Answer::Failed {
+                            message: words::sentence(&message),
+                        },
+                    };
+                    reply.send(answer)
+                });
+            }
+            Command::AskHelpers {
+                start,
+                engine: only_engine,
+                reply,
+            } => {
+                let _ = reply.send(ask_helpers(engine.media(), start, only_engine));
+            }
+            Command::ShowHelpers => show_helpers(engine.media()),
+            Command::GetHelper(helper) => {
+                engine.media().fetch(vec![helper]);
+            }
             Command::Keep(id) => {
                 if let Some(caught) = self.caught.remove(&id) {
                     let Caught { running, link, .. } = caught;
@@ -498,6 +548,13 @@ impl Backend {
             }
             Event::Failed(message) => {
                 ui::run(move |ui| ui.show_notice(&message));
+            }
+            Event::FromVideo(running) => {
+                // The window is mostly closed, as for other downloads from there.
+                let name = running.progress().borrow().file_name.clone();
+                let name = name.unwrap_or_else(|| tr("A download"));
+                self.notify("Download started".into(), name);
+                self.react(Event::Started(running));
             }
             Event::Started(running) => {
                 let id = running.id;
@@ -716,6 +773,135 @@ async fn start(engine: &Engine, id: Id) -> Result<Event, String> {
     Ok(Event::Started(running))
 }
 
+async fn list_formats(media: &Media, page: VideoPage) -> Answer {
+    let failed = |message: &str| Answer::Failed {
+        message: words::sentence(message),
+    };
+    match media.missing() {
+        None => return failed("Videos can't be downloaded on this system."),
+        Some(missing) if !missing.is_empty() => {
+            if let Fetch::Running { received, size } = &*media.fetching().borrow() {
+                return Answer::Getting {
+                    percent: percent(*received, *size),
+                };
+            }
+            let megabytes = |helper: Helper| helper.file().map_or(0, |file| file.megabytes);
+            return Answer::NeedsHelpers {
+                megabytes: missing.into_iter().map(megabytes).sum(),
+            };
+        }
+        Some(_) => {}
+    }
+    let listing = match media.list(&place(page)).await {
+        Ok(listing) => listing,
+        Err(error) => {
+            tracing::info!("no formats: {error}");
+            return failed(&error.to_string());
+        }
+    };
+    let formats = listing.choices.iter().map(|choice| Format {
+        id: choice.id.clone(),
+        kind: match choice.kind {
+            oxihaul_media::Kind::Video => FormatKind::Video,
+            oxihaul_media::Kind::Audio => FormatKind::Audio,
+            oxihaul_media::Kind::Mp3 => FormatKind::Mp3,
+        },
+        height: choice.height,
+        frames: choice.frames,
+        extension: choice.extension.clone(),
+        size: choice.size,
+        about: choice.about,
+        bitrate: choice.bitrate,
+    });
+    Answer::Formats {
+        formats: formats.collect(),
+        needs_engine: listing.needs_engine && Helper::Deno.file().is_some(),
+    }
+}
+
+fn place(page: VideoPage) -> Page {
+    Page {
+        url: page.url,
+        referer: page.referer,
+        media_url: page.media_url,
+    }
+}
+
+/// Starts one of the formats of a page. The click in the menu was the answer to
+/// every question, so this asks nothing more.
+async fn start_media(engine: &Engine, page: VideoPage, choice: &str) -> Result<Running, String> {
+    let listing = engine.media().list(&place(page)).await;
+    let listing = listing.map_err(|error| error.to_string())?;
+    let choice = listing
+        .choice(choice)
+        .ok_or("The site no longer offers this format.")?;
+    let settings = engine.settings().await.map_err(|error| sentence(&error))?;
+    let new = NewDownload {
+        page_url: listing.referer.clone(),
+        file_name: Some(listing.file_name(choice)),
+        sort: Sort::Folder,
+        media: Some(choice.recipe.clone()),
+        ..NewDownload::new(&listing.link, usual_folder(&settings)?)
+    };
+    let id = engine.add(new).await.map_err(|error| sentence(&error))?;
+    engine.start(id).await.map_err(|error| sentence(&error))
+}
+
+fn ask_helpers(media: &std::sync::Arc<Media>, start: bool, engine: bool) -> Answer {
+    let fetch = if start {
+        let wanted = if engine {
+            vec![Helper::Deno]
+        } else {
+            media.missing().unwrap_or_default()
+        };
+        if wanted.is_empty() {
+            return Answer::Done;
+        }
+        media.fetch(wanted)
+    } else {
+        media.fetching()
+    };
+    match &*fetch.borrow() {
+        Fetch::Running { received, size } => Answer::Getting {
+            percent: percent(*received, *size),
+        },
+        Fetch::Failed(message) => Answer::Failed {
+            message: words::sentence(message),
+        },
+        Fetch::Done | Fetch::Idle => Answer::Done,
+    }
+}
+
+/// At most 99, because the last file still has to be unpacked.
+pub fn percent(received: u64, size: u64) -> u32 {
+    (received * 100 / size.max(1)).min(99) as u32
+}
+
+/// Keeps the settings up to date while the programs are downloaded.
+async fn follow_helpers(media: std::sync::Arc<Media>) {
+    let mut fetching = media.fetching();
+    while fetching.changed().await.is_ok() {
+        if let Fetch::Failed(message) = &*fetching.borrow_and_update() {
+            tracing::warn!("no programs for video: {message}");
+        }
+        show_helpers(&media);
+        sleep(FAST).await;
+    }
+}
+
+fn show_helpers(media: &Media) {
+    let found = Helper::ALL.map(|helper| (helper, media.helpers().find(helper)));
+    let fetch = media.fetching().borrow().clone();
+    ui::run(move |ui| ui.show_helpers(&found, &fetch));
+}
+
+fn usual_folder(settings: &Settings) -> Result<PathBuf, String> {
+    match &settings.folder {
+        Some(folder) => Ok(folder.clone()),
+        None => oxihaul_platform::downloads_dir().map_err(|error| sentence(&error)),
+    }
+}
+
 /// Starts a download from the browser, and waits until its server has given the
 /// same file as to the browser. Otherwise nothing is left of it.
 async fn catch(engine: &Engine, download: BrowserDownload) -> Result<Caught, String> {
@@ -726,10 +912,7 @@ async fn catch(engine: &Engine, download: BrowserDownload) -> Result<Caught, Str
         return Err("The settings leave this download to the browser.".into());
     }
     let settings = engine.settings().await.map_err(|error| sentence(&error))?;
-    let folder = match settings.folder {
-        Some(folder) => folder,
-        None => oxihaul_platform::downloads_dir().map_err(|error| sentence(&error))?,
-    };
+    let folder = usual_folder(&settings)?;
     let link = download.url.clone();
     let new = NewDownload {
         page_url: download.page_url,

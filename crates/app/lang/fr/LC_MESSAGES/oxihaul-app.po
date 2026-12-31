@@ -589,3 +589,79 @@ msgstr "L'installation n'a pas démarré."
 
 msgid "This copy can't replace itself."
 msgstr "Cette copie ne peut pas se remplacer elle-même."
+
+# Video
+msgid "Get"
+msgstr "Installer"
+
+msgid "Update"
+msgstr "Mettre à jour"
+
+msgid "Not available for this system. Install it yourself to use it."
+msgstr "Pas disponible pour ce système. Installez-le vous-même pour l'utiliser."
+
+msgid "Uses the one that you installed."
+msgstr "Utilise celui que vous avez installé."
+
+msgid "Finds and downloads videos."
+msgstr "Trouve et télécharge les vidéos."
+
+msgid "Joins and converts video and sound."
+msgstr "Assemble et convertit l'image et le son."
+
+msgid "Finds more formats on YouTube. Optional."
+msgstr "Trouve plus de formats sur YouTube. Facultatif."
+
+msgid "Downloading: {}%"
+msgstr "Téléchargement : {} %"
+
+msgid "These free programs come from their own projects. Update them if a site stops working."
+msgstr "Ces programmes libres viennent de leurs propres projets. Mettez-les à jour si un site ne marche plus."
+
+msgid "Videos can't be downloaded on this system."
+msgstr "Les vidéos ne peuvent pas être téléchargées sur ce système."
+
+msgid "The site no longer offers this format."
+msgstr "Le site ne propose plus ce format."
+
+msgid "The programs for video aren't there yet. Get them in the settings."
+msgstr "Les programmes pour la vidéo ne sont pas encore là. Installez-les dans les réglages."
+
+msgid "This needs FFmpeg, which isn't there yet. Get it in the settings."
+msgstr "Il faut FFmpeg, qui n'est pas encore là. Installez-le dans les réglages."
+
+msgid "There is no video on this page that Oxihaul can download."
+msgstr "Il n'y a pas de vidéo qu'Oxihaul puisse télécharger sur cette page."
+
+msgid "This video is copy-protected, so it can't be downloaded."
+msgstr "Cette vidéo est protégée contre la copie et ne peut pas être téléchargée."
+
+msgid "This is live. It can be downloaded once it's over."
+msgstr "C'est du direct. Il pourra être téléchargé une fois terminé."
+
+msgid "The site shows this video only to people who sign in, and Oxihaul doesn't sign in."
+msgstr "Le site ne montre cette vidéo qu'aux personnes connectées, et Oxihaul ne se connecte pas."
+
+msgid "The site takes too long to answer."
+msgstr "Le site met trop de temps à répondre."
+
+msgid "yt-dlp stopped without saying why."
+msgstr "yt-dlp s'est arrêté sans dire pourquoi."
+
+msgid "yt-dlp finished without a file."
+msgstr "yt-dlp a terminé sans fichier."
+
+msgid "yt-dlp's answer makes no sense."
+msgstr "La réponse de yt-dlp n'a pas de sens."
+
+msgid "yt-dlp can't start: {}"
+msgstr "yt-dlp ne démarre pas : {}"
+
+msgid "There is no official version for this system."
+msgstr "Il n'y a pas de version officielle pour ce système."
+
+msgid "The program arrived damaged, so it wasn't used."
+msgstr "Le programme est arrivé abîmé et n'a pas été utilisé."
+
+msgid "The program can't be unpacked: {}"
+msgstr "Le programme ne peut pas être décompressé : {}"

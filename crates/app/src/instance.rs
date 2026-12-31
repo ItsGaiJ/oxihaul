@@ -42,10 +42,10 @@ pub fn claim(data_dir: &Path, show: bool) -> Result<Option<Instance>> {
             Ok(Answer::Done) => return Ok(None),
             Ok(Answer::Failed { message }) => return Err(message.into()),
             // It is just starting or ending.
-            Ok(Answer::Quitting | Answer::Hello { .. }) | Err(_) if Instant::now() < give_up => {
+            Ok(_) | Err(_) if Instant::now() < give_up => {
                 thread::sleep(Duration::from_millis(100));
             }
-            Ok(Answer::Quitting | Answer::Hello { .. }) | Err(_) => {
+            Ok(_) | Err(_) => {
                 return Err("Oxihaul is already running, but it doesn't answer.".into());
             }
         }
@@ -139,6 +139,15 @@ fn serve_one(mut stream: Stream, commands: &UnboundedSender<Command>) -> io::Res
         // Neither needs the interface, so a busy window doesn't delay them.
         Request::Hello => Answer::Hello { version: VERSION },
         Request::AddDownload(download) => return catch(stream, download, commands),
+        Request::ListFormats(page) => wait(commands, |reply| Command::ListFormats(page, reply)),
+        Request::StartMedia { page, choice } => {
+            wait(commands, |reply| Command::StartMedia(page, choice, reply))
+        }
+        Request::GetHelpers { start, engine } => wait(commands, |reply| Command::AskHelpers {
+            start,
+            engine,
+            reply,
+        }),
         request => answer(request),
     };
     write(&mut stream, &answer)
@@ -167,6 +176,16 @@ fn catch(
         });
     }
     written
+}
+
+/// Leaves a request to the backend. Finding formats can take a minute.
+fn wait(
+    commands: &UnboundedSender<Command>,
+    command: impl FnOnce(mpsc::Sender<Answer>) -> Command,
+) -> Answer {
+    let (reply, answer) = mpsc::channel();
+    let _ = commands.send(command(reply));
+    answer.recv().unwrap_or(Answer::Quitting)
 }
 
 fn answer(request: Request) -> Answer {

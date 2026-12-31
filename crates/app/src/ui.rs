@@ -11,6 +11,7 @@ use oxihaul_engine::{
     Category, DEFAULT_CONNECTIONS, Id, NewDownload, Place, Preview, Settings, SiteRule, Sort,
     tidy_types,
 };
+use oxihaul_media::{Fetch, Found, Helper};
 use oxihaul_protocol::{Answer, Request};
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use slint::{
@@ -19,7 +20,7 @@ use slint::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::backend::{Command, Lists, When};
+use crate::backend::{Command, Lists, When, percent};
 use crate::menu::{self, Deed, Item, Page, Spot};
 use crate::update::{self, Version};
 use crate::view;
@@ -31,7 +32,8 @@ mod made {
 }
 pub use made::{Action, Row, Tone};
 use made::{
-    AddWindow, Appearance, Bar, Choice, Entry, MainWindow, MenuWindow, SettingsWindow, Tray, Update,
+    AddWindow, Appearance, Bar, Choice, Entry, MainWindow, MenuWindow, Program, SettingsWindow,
+    Tray, Update,
 };
 
 /// Bytes per second.
@@ -47,6 +49,9 @@ const LIMITS: [Option<u64>; 7] = [
 
 /// The file with the licences of everything that Oxihaul is made from.
 const LICENCES: &str = "THIRD-PARTY-LICENSES.html";
+
+/// The place of the page about video in the settings.
+const VIDEO_TAB: i32 = 4;
 
 /// How long a link must stay the same before its server is asked.
 const TYPING: Duration = Duration::from_millis(400);
@@ -270,7 +275,11 @@ impl Ui {
                 return Answer::Quitting;
             }
             // Answered without the interface.
-            Request::Hello | Request::AddDownload(_) => {
+            Request::Hello
+            | Request::AddDownload(_)
+            | Request::ListFormats(_)
+            | Request::StartMedia { .. }
+            | Request::GetHelpers { .. } => {
                 return Answer::Failed {
                     message: "This isn't for the window.".into(),
                 };
@@ -930,6 +939,7 @@ impl Ui {
             self.choose_category(0);
             self.choose_site(0);
             self.show_known_news();
+            self.send(Command::ShowHelpers);
             if let Some(SettingsOpen { main, .. }) = &*self.settings_window.borrow() {
                 self.show_over_main(main, main.get_wanted_width(), main.get_wanted_height());
             }
@@ -998,6 +1008,14 @@ impl Ui {
                 && let Some(site) = open.site.borrow().clone()
             {
                 ui.send(Command::RemoveSite(site));
+            }
+        }));
+
+        main.on_get_program(self.action_with(|ui, index: i32| {
+            let helper = usize::try_from(index).ok();
+            if let Some(helper) = helper.and_then(|index| Helper::ALL.get(index)) {
+                ui.show_problem("");
+                ui.send(Command::GetHelper(*helper));
             }
         }));
 
@@ -1174,6 +1192,42 @@ impl Ui {
     pub fn show_problem(&self, text: &str) {
         if let Some(open) = &*self.settings_window.borrow() {
             open.main.set_problem(sentence(text).into());
+        }
+    }
+
+    /// Shows which of the programs for video are there. `found` has all of them,
+    /// in their usual order.
+    pub fn show_helpers(&self, found: &[(Helper, Option<Found>)], fetch: &Fetch) {
+        let open = self.settings_window.borrow();
+        let Some(SettingsOpen { main, .. }) = &*open else {
+            return;
+        };
+        let programs: Vec<Program> = found
+            .iter()
+            .map(|(helper, found)| Program {
+                here: found.is_some(),
+                own: found.as_ref().is_some_and(|found| found.version.is_some()),
+                version: found
+                    .as_ref()
+                    .and_then(|found| found.version.as_deref())
+                    .unwrap_or_default()
+                    .trim_start_matches('v')
+                    .into(),
+                available: helper.file().is_some(),
+            })
+            .collect();
+        main.set_programs(ModelRc::from(programs.as_slice()));
+        main.set_getting(match fetch {
+            Fetch::Running { received, size } => {
+                i32::try_from(percent(*received, *size)).unwrap_or(0)
+            }
+            _ => -1,
+        });
+        main.set_got(*fetch == Fetch::Done);
+        if let Fetch::Failed(message) = fetch
+            && main.get_tab() == VIDEO_TAB
+        {
+            main.set_problem(sentence(message).into());
         }
     }
 

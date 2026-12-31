@@ -19,11 +19,11 @@ path = "src/main.rs"
 clap.workspace = true
 jiff.workspace = true
 oxihaul-engine.workspace = true
+oxihaul-media.workspace = true
 oxihaul-platform.workspace = true
 oxihaul-protocol.workspace = true
 reqwest.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 slint.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 tracing.workspace = true
@@ -35,5 +35,6 @@ slint-build.workspace = true
 winresource = { version = "0.1.34", default-features = false }
 
 [dev-dependencies]
+oxihaul-stand-in.workspace = true
 oxihaul-test-server.workspace = true
 tempfile.workspace = true

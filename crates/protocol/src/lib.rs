@@ -39,13 +39,34 @@ pub enum Request {
     Hello,
     /// Take over a download from the browser.
     AddDownload(BrowserDownload),
+    /// What can be downloaded from a page with a video.
+    ListFormats(VideoPage),
+    /// Download one of them, by its `id`.
+    StartMedia {
+        page: VideoPage,
+        choice: String,
+    },
+    /// How far the programs for video are.
+    GetHelpers {
+        /// Begin to download what is missing.
+        start: bool,
+        /// Only the optional JavaScript engine.
+        engine: bool,
+    },
 }
 
 impl Request {
     /// Whether the browser may ask for this. The rest is for Oxihaul's own
     /// programs.
     pub fn is_for_browsers(&self) -> bool {
-        matches!(self, Self::Hello | Self::AddDownload(_))
+        matches!(
+            self,
+            Self::Hello
+                | Self::AddDownload(_)
+                | Self::ListFormats(_)
+                | Self::StartMedia { .. }
+                | Self::GetHelpers { .. }
+        )
     }
 }
 
@@ -75,11 +96,69 @@ impl fmt::Debug for BrowserDownload {
     }
 }
 
+/// Where a video is. Everything in here comes from outside.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoPage {
+    /// The page or the frame with the video.
+    pub url: String,
+    /// The page around that frame.
+    pub referer: Option<String>,
+    /// The video's own link, if it is a file.
+    pub media_url: Option<String>,
+}
+
+/// Nothing in it may end up in a log.
+impl fmt::Debug for VideoPage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("VideoPage")
+    }
+}
+
+/// One line of the menu under a video.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Format {
+    pub id: String,
+    pub kind: FormatKind,
+    /// As in `1080p`.
+    pub height: Option<u32>,
+    /// Frames per second, if there are more than usual.
+    pub frames: Option<u32>,
+    pub extension: String,
+    pub size: Option<u64>,
+    /// Whether `size` is only an estimate.
+    pub about: bool,
+    /// Kilobits per second.
+    pub bitrate: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FormatKind {
+    Video,
+    /// The original sound.
+    Audio,
+    /// The sound, converted.
+    Mp3,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Answer {
     /// For a download from the browser: the app has it, so the browser can stop.
     Done,
+    Formats {
+        formats: Vec<Format>,
+        /// Whether there would be more with the JavaScript engine.
+        needs_engine: bool,
+    },
+    /// The programs for video have to be downloaded first.
+    NeedsHelpers {
+        megabytes: u32,
+    },
+    /// They are being downloaded.
+    Getting {
+        percent: u32,
+    },
     Hello {
         version: u32,
     },
@@ -148,6 +227,20 @@ mod tests {
         assert_eq!(download.cookies.as_deref(), Some("c=5ecret"));
         assert_eq!((download.size, download.page_url), (Some(7), None));
         assert!(read(r#"{"type":"hello"}"#).is_for_browsers());
+        let page = r#"{"url":"https://a.test/5ecret"}"#;
+        let list = read(&format!(
+            "{{\"type\":\"list_formats\",{}",
+            page.trim_start_matches('{')
+        ));
+        assert!(matches!(&list, Request::ListFormats(page) if page.referer.is_none()));
+        let start = read(&format!(
+            "{{\"type\":\"start_media\",\"page\":{page},\"choice\":\"mp3\"}}"
+        ));
+        let get = read(r#"{"type":"get_helpers","start":true,"engine":false}"#);
+        for request in [list, start, get] {
+            assert!(request.is_for_browsers());
+            assert!(!format!("{request:?}").contains("5ecret"));
+        }
         assert!(!read(r#"{"type":"quit"}"#).is_for_browsers());
     }
 
