@@ -54,6 +54,7 @@ pub struct Media {
     listings: Mutex<HashMap<Page, Remembered>>,
     ready: Arc<Mutex<Option<Ready>>>,
     fetch: watch::Sender<Fetch>,
+    updates: watch::Sender<Updates>,
 }
 
 /// Where a video is.
@@ -90,6 +91,17 @@ pub enum Fetch {
         size: u64,
     },
     Done,
+    Failed(String),
+}
+
+/// What is known about newer versions of the helper programs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Updates {
+    #[default]
+    Unknown,
+    Checking,
+    /// Those that have a newer version.
+    Known(Vec<Helper>),
     Failed(String),
 }
 
@@ -132,6 +144,7 @@ impl Media {
             listings: Mutex::default(),
             ready: Arc::default(),
             fetch: watch::Sender::default(),
+            updates: watch::Sender::default(),
         })
     }
 
@@ -196,6 +209,13 @@ impl Media {
                     end = Fetch::Failed(message);
                     break;
                 }
+                media.updates.send_if_modified(|updates| match updates {
+                    Updates::Known(newer) => {
+                        newer.retain(|one| *one != helper);
+                        true
+                    }
+                    _ => false,
+                });
                 before += own;
                 size = others + own;
             }
@@ -210,6 +230,39 @@ impl Media {
     /// How far [`Self::fetch`] is.
     pub fn fetching(&self) -> watch::Receiver<Fetch> {
         self.fetch.subscribe()
+    }
+
+    /// Looks for newer versions of the programs that Oxihaul downloaded. Does
+    /// nothing while that is already happening.
+    pub fn check(self: &Arc<Self>) -> watch::Receiver<Updates> {
+        let started = self.updates.send_if_modified(|updates| {
+            let idle = *updates != Updates::Checking;
+            *updates = Updates::Checking;
+            idle
+        });
+        if started {
+            let media = self.clone();
+            tokio::spawn(async move {
+                let mut newer = Vec::new();
+                for helper in Helper::ALL {
+                    match media.helpers.has_newer(helper).await {
+                        Ok(true) => newer.push(helper),
+                        Ok(false) => {}
+                        Err(message) => {
+                            media.updates.send_replace(Updates::Failed(message));
+                            return;
+                        }
+                    }
+                }
+                media.updates.send_replace(Updates::Known(newer));
+            });
+        }
+        self.updates.subscribe()
+    }
+
+    /// What [`Self::check`] found.
+    pub fn updates(&self) -> watch::Receiver<Updates> {
+        self.updates.subscribe()
     }
 
     /// Finds out what can be downloaded from a page.

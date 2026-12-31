@@ -16,7 +16,7 @@ use oxihaul_engine::{
     Settings, SiteRule, Sort, State,
 };
 use oxihaul_grabber::Url;
-use oxihaul_media::{Fetch, Helper, Media, Page};
+use oxihaul_media::{Fetch, Helper, Media, Page, Updates};
 use oxihaul_protocol::{
     Answer, BrowserDownload, Format, FormatKind, LinkScan, PageScan, SiteChoice, VideoPage,
 };
@@ -76,6 +76,8 @@ pub enum Command {
     ShowHelpers,
     /// Gets the newest version of one of them.
     GetHelper(Helper),
+    /// Looks for newer versions of them.
+    CheckHelpers,
     /// Gets those without which there are no videos.
     GetNeededHelpers,
     /// The browser knows that its download is here now.
@@ -439,6 +441,7 @@ impl Backend {
             Command::GetHelper(helper) => {
                 engine.media().fetch(vec![helper]);
             }
+            Command::CheckHelpers => drop(engine.media().check()),
             Command::GetNeededHelpers => {
                 let needed = engine.media().missing().unwrap_or_default();
                 if !needed.is_empty() {
@@ -979,10 +982,20 @@ pub fn percent(received: u64, size: u64) -> u32 {
 
 /// Keeps the settings up to date while the programs are downloaded.
 async fn follow_helpers(media: std::sync::Arc<Media>) {
-    let mut fetching = media.fetching();
-    while fetching.changed().await.is_ok() {
+    let (mut fetching, mut updates) = (media.fetching(), media.updates());
+    loop {
+        let changed = tokio::select! {
+            changed = fetching.changed() => changed,
+            changed = updates.changed() => changed,
+        };
+        if changed.is_err() {
+            return;
+        }
         if let Fetch::Failed(message) = &*fetching.borrow_and_update() {
             tracing::warn!("no programs for video: {message}");
+        }
+        if let Updates::Failed(message) = &*updates.borrow_and_update() {
+            tracing::warn!("no news about the programs for video: {message}");
         }
         show_helpers(&media);
         sleep(FAST).await;
@@ -995,7 +1008,8 @@ fn show_helpers(media: &Media) {
     let needed = media.missing().unwrap_or_default();
     let needed = needed.into_iter().map(megabytes).sum();
     let fetch = media.fetching().borrow().clone();
-    ui::run(move |ui| ui.show_helpers(&found, needed, &fetch));
+    let updates = media.updates().borrow().clone();
+    ui::run(move |ui| ui.show_helpers(&found, needed, &fetch, &updates));
 }
 
 fn usual_folder(settings: &Settings) -> Result<PathBuf, String> {

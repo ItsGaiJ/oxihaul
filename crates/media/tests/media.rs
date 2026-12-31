@@ -5,7 +5,7 @@ use std::io::{Cursor, Write};
 use std::path::Path;
 use std::time::Duration;
 
-use oxihaul_media::{Error, Fetch, Helper, Media, Order, Page, Recipe, Step, Then};
+use oxihaul_media::{Error, Fetch, Helper, Media, Order, Page, Recipe, Step, Then, Updates};
 use oxihaul_test_server::{Behaviour, TestServer};
 use serde_json::json;
 use tokio::time::timeout;
@@ -336,12 +336,22 @@ async fn gets_helpers_only_if_they_are_the_published_ones() {
     assert_eq!(fs::read(&found.program).unwrap(), b"one");
     assert!(found.program.with_file_name("_internal").is_dir());
 
+    let check = async || {
+        let mut updates = media.check();
+        let end = updates.wait_for(|updates| *updates != Updates::Checking);
+        end.await.unwrap().clone()
+    };
+    // Nothing to say about programs that aren't there.
+    assert_eq!(check().await, Updates::Known(vec![]));
+
     // The same version isn't downloaded twice.
     assert_eq!(get(&[Helper::YtDlp]).await, Fetch::Done);
     assert_eq!(server.stats(&path).requests.len(), 1);
 
     let second = pack(Helper::YtDlp, &[(name, b"two")]);
-    publish(&server, Helper::YtDlp, "2027.01.01", second);
+    let path = publish(&server, Helper::YtDlp, "2027.01.01", second);
+    assert_eq!(check().await, Updates::Known(vec![Helper::YtDlp]));
+    assert!(server.stats(&path).requests.is_empty(), "only looked");
     if Helper::Ffmpeg.file().is_some() {
         let name = program(Helper::Ffmpeg);
         let inside = format!("ffmpeg-master/bin/{name}");
@@ -366,6 +376,7 @@ async fn gets_helpers_only_if_they_are_the_published_ones() {
     let engine = pack(Helper::Deno, &[(program(Helper::Deno), b"js")]);
     publish(&server, Helper::Deno, "v2.9.10", engine);
     assert_eq!(get(&[Helper::YtDlp, Helper::Deno]).await, Fetch::Done);
+    assert_eq!(*media.updates().borrow(), Updates::Known(vec![]));
     let new = media.helpers().find(Helper::YtDlp).unwrap();
     assert_eq!(fs::read(&new.program).unwrap(), b"two");
     assert!(found.program.exists(), "the old one may still run");

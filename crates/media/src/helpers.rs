@@ -112,6 +112,15 @@ struct Record {
     checksum: String,
 }
 
+/// The newest version of a program.
+struct Published {
+    tag: String,
+    /// Where its archive is.
+    link: String,
+    /// The checksum of that.
+    wanted: String,
+}
+
 /// The programs in the data folder.
 #[derive(Clone, Debug)]
 pub struct Helpers {
@@ -176,6 +185,50 @@ impl Helpers {
         serde_json::from_str(&text).ok()
     }
 
+    /// Whether a newer version than Oxihaul's own copy is published.
+    pub async fn has_newer(&self, helper: Helper) -> Result<bool, String> {
+        let (Some(file), Some(record), Some(_)) =
+            (helper.file(), self.record(helper), self.own(helper))
+        else {
+            return Ok(false);
+        };
+        let client = github::client(self.test)?;
+        let published = self.published(&client, helper, file.archive).await?;
+        Ok(published.wanted != record.checksum)
+    }
+
+    /// Finds the newest version, without downloading it.
+    async fn published(
+        &self,
+        client: &Client,
+        helper: Helper,
+        archive: &str,
+    ) -> Result<Published, String> {
+        let project = format!("{}/{}/releases", self.github, helper.project());
+        let tag = match helper {
+            // The only release, whose files are replaced every day.
+            Helper::Ffmpeg => "latest".to_owned(),
+            _ => newest(client, &project).await?,
+        };
+        let link = |name: &str| format!("{project}/download/{tag}/{name}");
+        let wanted = match helper.sums() {
+            Sums::List(list) => {
+                let list = github::open(client, &link(list)).await?;
+                github::checksum(&github::text(list).await?, archive)
+            }
+            Sums::Next(ending) => {
+                let sum = github::open(client, &link(&format!("{archive}{ending}"))).await?;
+                github::only_checksum(&github::text(sum).await?)
+            }
+        }
+        .ok_or_else(github::nonsense)?;
+        Ok(Published {
+            link: link(archive),
+            tag,
+            wanted,
+        })
+    }
+
     /// Downloads the newest version. Does nothing if it's already here. `show`
     /// hears how many bytes there are, and how many there will be.
     pub async fn get(
@@ -187,25 +240,7 @@ impl Helpers {
             .file()
             .ok_or("There is no official version for this system.")?;
         let client = github::client(self.test)?;
-        let project = format!("{}/{}/releases", self.github, helper.project());
-        let tag = match helper {
-            // The only release, whose files are replaced every day.
-            Helper::Ffmpeg => "latest".to_owned(),
-            _ => newest(&client, &project).await?,
-        };
-        let link = |name: &str| format!("{project}/download/{tag}/{name}");
-        let wanted = match helper.sums() {
-            Sums::List(list) => {
-                let list = github::open(&client, &link(list)).await?;
-                github::checksum(&github::text(list).await?, file.archive)
-            }
-            Sums::Next(ending) => {
-                let name = format!("{}{ending}", file.archive);
-                let sum = github::open(&client, &link(&name)).await?;
-                github::only_checksum(&github::text(sum).await?)
-            }
-        }
-        .ok_or_else(github::nonsense)?;
+        let Published { tag, link, wanted } = self.published(&client, helper, file.archive).await?;
         let same = self
             .record(helper)
             .is_some_and(|record| record.checksum == wanted);
@@ -220,7 +255,7 @@ impl Helpers {
             .tempdir_in(&self.folder)
             .map_err(github::on_disk)?;
         let archive = work.path().join("archive");
-        let answer = github::open(&client, &link(file.archive)).await?;
+        let answer = github::open(&client, &link).await?;
         let sum = github::save(answer, &archive, LARGEST_ARCHIVE, show).await?;
         if sum != wanted {
             return Err("The program arrived damaged, so it wasn't used.".into());

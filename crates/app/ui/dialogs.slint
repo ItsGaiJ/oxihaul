@@ -337,8 +337,10 @@ export component SettingsWindow inherits SmallWindow {
     in property <int> needed;
     // How many percent of one of them are here, or -1.
     in property <int> getting: -1;
-    // Whether one of them was just brought up to date.
-    in property <bool> got;
+    // What is known about newer versions of them.
+    in property <Update> programs-news;
+    // Whether Oxihaul downloaded one of them.
+    property <bool> has-own: root.programs.length == 3 && (root.programs[0].own || root.programs[1].own || root.programs[2].own);
 
     in property <string> version;
     in property <Update> update;
@@ -375,6 +377,7 @@ export component SettingsWindow inherits SmallWindow {
     callback remove-site;
     callback get-program(int);
     callback get-needed;
+    callback check-programs;
     callback check-update;
     callback install-update;
     callback open-news;
@@ -783,10 +786,11 @@ export component SettingsWindow inherits SmallWindow {
                     }
                 }
 
-                if program.available: VerticalLayout {
+                if program.available && (!program.own || program.newer): VerticalLayout {
                     alignment: center;
                     Button {
                         text: program.own ? @tr("Update") : @tr("Get");
+                        primary: program.newer;
                         enabled: root.getting < 0;
                         clicked => {
                             root.get-program(index);
@@ -795,10 +799,28 @@ export component SettingsWindow inherits SmallWindow {
                 }
             }
 
-            Hint {
-                text: root.getting >= 0 ? @tr("Downloading: {}%", root.getting)
-                    : root.got ? @tr("You have the newest version.")
-                    : @tr("These free programs come from their own projects. Update them if a site stops working.");
+            HorizontalLayout {
+                spacing: 10px;
+                Hint {
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                    text: root.getting >= 0 ? @tr("Downloading: {}%", root.getting)
+                        : root.programs-news == Update.checking ? @tr("Checking for updates…")
+                        : root.programs-news == Update.newest ? @tr("You have the newest versions.")
+                        : root.programs-news == Update.available ? @tr("There are updates.")
+                        : @tr("These free programs come from their own projects. Look for updates if a site stops working.");
+                }
+
+                if root.has-own: VerticalLayout {
+                    alignment: center;
+                    Button {
+                        text: @tr("Check for updates");
+                        enabled: root.getting < 0 && root.programs-news != Update.checking;
+                        clicked => {
+                            root.check-programs();
+                        }
+                    }
+                }
             }
         }
 

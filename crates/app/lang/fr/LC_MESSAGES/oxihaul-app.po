@@ -627,8 +627,17 @@ msgstr "Trouve plus de formats sur YouTube. Facultatif."
 msgid "Downloading: {}%"
 msgstr "Téléchargement : {} %"
 
-msgid "These free programs come from their own projects. Update them if a site stops working."
-msgstr "Ces programmes libres viennent de leurs propres projets. Mettez-les à jour si un site ne marche plus."
+msgid "These free programs come from their own projects. Look for updates if a site stops working."
+msgstr "Ces programmes libres viennent de leurs propres projets. Cherchez des mises à jour si un site ne marche plus."
+
+msgid "You have the newest versions."
+msgstr "Vous avez les dernières versions."
+
+msgid "There are updates."
+msgstr "Des mises à jour sont disponibles."
+
+msgid "The site refuses to give this video."
+msgstr "Le site refuse de donner cette vidéo."
 
 msgid "Videos can't be downloaded on this system."
 msgstr "Les vidéos ne peuvent pas être téléchargées sur ce système."

@@ -11,7 +11,7 @@ use oxihaul_engine::{
     Category, DEFAULT_CONNECTIONS, Id, NewDownload, Place, Preview, Settings, SiteRule, Sort,
     tidy_types,
 };
-use oxihaul_media::{Fetch, Found, Helper};
+use oxihaul_media::{Fetch, Found, Helper, Updates};
 use oxihaul_platform::Watch;
 use oxihaul_protocol::{Answer, Request};
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
@@ -1224,6 +1224,11 @@ impl Ui {
             }
         }));
 
+        main.on_check_programs(self.action(|ui| {
+            ui.show_problem("");
+            ui.send(Command::CheckHelpers);
+        }));
+
         main.on_get_needed(self.action(|ui| {
             ui.show_problem("");
             ui.send(Command::GetNeededHelpers);
@@ -1422,10 +1427,20 @@ impl Ui {
     /// Shows which of the programs for video are there. `found` has all of them,
     /// in their usual order. `needed` is how many megabytes are missing before any
     /// video can be downloaded.
-    pub fn show_helpers(&self, found: &[(Helper, Option<Found>)], needed: u32, fetch: &Fetch) {
+    pub fn show_helpers(
+        &self,
+        found: &[(Helper, Option<Found>)],
+        needed: u32,
+        fetch: &Fetch,
+        updates: &Updates,
+    ) {
         let open = self.settings_window.borrow();
         let Some(SettingsOpen { main, .. }) = &*open else {
             return;
+        };
+        let newer = match updates {
+            Updates::Known(newer) => newer.as_slice(),
+            _ => &[],
         };
         let programs: Vec<Program> = found
             .iter()
@@ -1439,6 +1454,7 @@ impl Ui {
                     .trim_start_matches('v')
                     .into(),
                 available: helper.file().is_some(),
+                newer: newer.contains(helper),
             })
             .collect();
         main.set_programs(ModelRc::from(programs.as_slice()));
@@ -1449,8 +1465,13 @@ impl Ui {
             }
             _ => -1,
         });
-        main.set_got(*fetch == Fetch::Done);
-        if let Fetch::Failed(message) = fetch
+        main.set_programs_news(match updates {
+            Updates::Unknown | Updates::Failed(_) => Update::Unknown,
+            Updates::Checking => Update::Checking,
+            Updates::Known(newer) if newer.is_empty() => Update::Newest,
+            Updates::Known(_) => Update::Available,
+        });
+        if let (Fetch::Failed(message), _) | (_, Updates::Failed(message)) = (fetch, updates)
             && main.get_tab() == VIDEO_TAB
         {
             main.set_problem(sentence(message).into());
