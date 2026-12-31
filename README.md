@@ -34,6 +34,8 @@ Firefox.
   them together.
 - **Categories** that sort files by type, each with its own folder.
 - **Site rules** for the number of connections, and for sites that Firefox should keep.
+- **A button in Firefox's toolbar** that stops Oxihaul from catching downloads, everywhere
+  or only on one site.
 - In English and French.
 
 ## Requirements
@@ -65,6 +67,10 @@ never looks for updates by itself.
 
 Start Oxihaul once, so that Firefox can find it, then add the extension. The
 [extension's page](extension/README.md) says how, and which downloads stay with Firefox.
+
+The button in Firefox's toolbar turns catching on and off, for all sites or only for the one
+you're on. While it's off, you can still right-click a link, a picture, a video or a sound
+and choose **Oxihaul** to download it.
 
 Hold **Alt** while clicking a link to leave that one download to Firefox.
 
