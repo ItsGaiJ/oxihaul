@@ -18,26 +18,22 @@ Firefox.
 
 ## Features
 
-- **Several connections per file**, 8 by default. A connection that finishes early takes
-  over half of the largest piece that is left.
+- **Several connections per file**, 16 by default, and fewer by itself where a server
+  doesn't allow that many. A connection that finishes early takes over half of the largest
+  piece that is left.
 - **Resumes after anything**: a lost connection, a crash or a restart. Oxihaul records
   progress only once the data is safely on disk, and checks that the file on the server
-  is still the same.
-- **Expired links can be replaced.** Paste a new link and the download continues from
-  where it was.
-- **Works with Firefox.** Click a download as usual and Oxihaul takes it. If it can't,
-  Firefox downloads the file itself, so nothing gets lost.
+  is still the same. If a link has expired, paste a new one and the download continues
+  from where it was.
 - **Video and audio.** Point at the button on a video in Firefox and choose a size and a
   file type, or only the sound: as the site has it, or as an MP3. Copy-protected video
   never works.
+- **A link grabber.** Right-click a page in Firefox, or paste a link or a text, and
+  choose from all the files in it. Filter them by group, type, size, name and site.
 - **A queue**, with as many downloads at once as you like, and a speed limit for all of
   them together.
 - **Categories** that sort files by type, each with its own folder.
 - **Site rules** for the number of connections, and for sites that Firefox should keep.
-- **Stays out of the way.** Closing the window doesn't stop downloads, and copying a link
-  never opens one. The window is small and has light and dark themes.
-- **No account, no activation, no ads, no tracking.** The interface is native: there is
-  no browser inside.
 - In English and French.
 
 ## Requirements
@@ -51,9 +47,7 @@ packages for them yet.
 ## Installation
 
 Get the latest version from the
-[Releases page](https://github.com/ItsGaiJ/oxihaul/releases). If there is none yet, the
-first one is still being prepared: [build Oxihaul from source](#building-from-source)
-until then.
+[Releases page](https://github.com/ItsGaiJ/oxihaul/releases).
 
 - **`oxihaul-<version>-setup.exe`** installs Oxihaul for your account. It doesn't need
   administrator rights.
@@ -85,6 +79,27 @@ from their projects' releases on GitHub, and only runs them if their checksums m
 Video sites change often. If one stops working, open **Settings**, then **Video**, and
 update yt-dlp there. Videos that need an account don't work.
 
+### Link grabber
+
+In Firefox, right-click a page and choose **Find files on this page**. A link and selected
+text have their own line there. Oxihaul reads the page as it is now, so it also sees links
+made by scripts and files that the page loaded in the background. It looks at one page at
+a time and never follows links by itself.
+
+You can also open **Link grabber…** from the **…** menu and paste a list of links, one on
+each line, or any other text with links. In a list of links, everything is ticked, except
+what turns out to be a page or missing. A single page's address shows the files on that page.
+
+It then asks the servers for the size of each file, a few at a time and without your
+cookies. What you choose is downloaded at once or added to the queue.
+
+Two options are off until you turn them on in **Settings**, and only work on Windows:
+
+- The icon in the notification area can count the links you copy. Nothing opens; the
+  icon's menu shows them when you want to see them.
+- <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F9</kbd> can open the link grabber with what you
+  copied, from any program.
+
 ## Using it
 
 Oxihaul lives in the notification area. Click its icon to open the window, and right-click
@@ -93,6 +108,7 @@ a download for everything you can do with it.
 | Key | What it does |
 | --- | --- |
 | <kbd>Ctrl</kbd>+<kbd>V</kbd> or <kbd>Ctrl</kbd>+<kbd>N</kbd> | Add the link you copied |
+| <kbd>Ctrl</kbd>+<kbd>V</kbd> with several links | Open them in the link grabber |
 | <kbd>Space</kbd> | Pause or resume the chosen download |
 | <kbd>Delete</kbd> | Remove it from the list |
 | <kbd>Esc</kbd> | Close a question or a message |
@@ -103,7 +119,12 @@ a download for everything you can do with it.
 
 Oxihaul has no telemetry. It connects only to the servers of your downloads, and to GitHub
 when you check for updates or get the programs for video. When you point at the button on a
-video, yt-dlp asks its site for the formats, without your cookies.
+video, yt-dlp asks its site for the formats, without your cookies. When you use the link
+grabber, Oxihaul asks the servers of the files it found for their sizes, also without your
+cookies.
+
+If you let Oxihaul count copied links, it keeps them in memory only, and forgets them when
+it ends. It ignores what password managers mark as secret.
 
 Firefox sends the cookies for a link along with it, because many sites need them. They are
 stored on your PC, sent only to that site, and deleted when the download finishes.
@@ -125,6 +146,7 @@ The programs are then in `target/release`: start `oxihaul`. To build the install
 | `crates/engine` | Downloads, resuming, the queue and the database |
 | `crates/app` | The window and the tray icon, made with [Slint](https://slint.dev) |
 | `crates/media` | Video and audio: gets and runs yt-dlp and FFmpeg |
+| `crates/grabber` | Finds links in pages and texts, sorts them and asks about them |
 | `crates/bridge` | The small program that Firefox talks to |
 | `crates/protocol` | The messages between these programs |
 | `crates/platform` | Everything that differs between systems |
