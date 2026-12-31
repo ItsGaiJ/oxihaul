@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 const LONGEST: usize = 1024 * 1024;
 
 /// Raise this when older programs would misunderstand a message.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// The name under which Firefox finds the bridge.
 pub const BRIDGE: &str = "oxihaul";
@@ -50,13 +50,8 @@ pub enum Request {
         page: VideoPage,
         choice: String,
     },
-    /// How far the programs for video are.
-    GetHelpers {
-        /// Begin to download what is missing.
-        start: bool,
-        /// Only the optional JavaScript engine.
-        engine: bool,
-    },
+    /// Show where the user can get the programs for video.
+    SetUpVideo,
     /// Show the files on a page.
     ScanPage(PageScan),
     /// Show the files on the page behind a link, or the file that it leads to.
@@ -76,7 +71,7 @@ impl Request {
                 | Self::AddDownload(_)
                 | Self::ListFormats(_)
                 | Self::StartMedia { .. }
-                | Self::GetHelpers { .. }
+                | Self::SetUpVideo
                 | Self::ScanPage(_)
                 | Self::ScanLink(_)
         )
@@ -252,13 +247,9 @@ pub enum Answer {
     Done,
     Formats {
         formats: Vec<Format>,
-        /// Whether there would be more with the JavaScript engine.
-        needs_engine: bool,
     },
-    /// The programs for video have to be downloaded first.
-    NeedsHelpers {
-        megabytes: u32,
-    },
+    /// The user has to get the programs for video first.
+    NeedsHelpers,
     /// They are being downloaded.
     Getting {
         percent: u32,
@@ -353,7 +344,7 @@ mod tests {
         let start = read(&format!(
             "{{\"type\":\"start_media\",\"page\":{page},\"choice\":\"mp3\"}}"
         ));
-        let get = read(r#"{"type":"get_helpers","start":true,"engine":false}"#);
+        let set_up = read(r#"{"type":"set_up_video"}"#);
         let scan = read(
             r#"{"type":"scan_page","id":"1","url":"https://a.test/5ecret","title":"5ecret",
                 "cookies":"c=5ecret","last":true,"links":[
@@ -366,7 +357,7 @@ mod tests {
         assert_eq!(part.links[0].place, LinkPlace::Image);
         assert!(!format!("{part:?} {:?}", part.links).contains("5ecret"));
         let link = read(r#"{"type":"scan_link","url":"https://a.test/5ecret"}"#);
-        for request in [list, start, get, scan, link, site] {
+        for request in [list, start, set_up, scan, link, site] {
             assert!(request.is_for_browsers());
             assert!(!format!("{request:?}").contains("5ecret"));
         }

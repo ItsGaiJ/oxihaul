@@ -72,15 +72,12 @@ pub enum Command {
     /// The browser asks what happens to downloads from a site, or changes it.
     Site(SiteChoice, mpsc::Sender<Answer>),
     /// The browser wants the programs for video, or to know how far they are.
-    AskHelpers {
-        start: bool,
-        engine: bool,
-        reply: mpsc::Sender<Answer>,
-    },
     /// The settings show the programs for video.
     ShowHelpers,
     /// Gets the newest version of one of them.
     GetHelper(Helper),
+    /// Gets those without which there are no videos.
+    GetNeededHelpers,
     /// The browser knows that its download is here now.
     Keep(Id),
     /// The user wants a download from the browser, and its file in this folder.
@@ -438,16 +435,15 @@ impl Backend {
                     reply.send(answer)
                 });
             }
-            Command::AskHelpers {
-                start,
-                engine: only_engine,
-                reply,
-            } => {
-                let _ = reply.send(ask_helpers(engine.media(), start, only_engine));
-            }
             Command::ShowHelpers => show_helpers(engine.media()),
             Command::GetHelper(helper) => {
                 engine.media().fetch(vec![helper]);
+            }
+            Command::GetNeededHelpers => {
+                let needed = engine.media().missing().unwrap_or_default();
+                if !needed.is_empty() {
+                    engine.media().fetch(needed);
+                }
             }
             Command::Keep(id) => {
                 if let Some(caught) = self.caught.remove(&id) {
@@ -923,10 +919,7 @@ async fn list_formats(media: &Media, page: VideoPage) -> Answer {
                     percent: percent(*received, *size),
                 };
             }
-            let megabytes = |helper: Helper| helper.file().map_or(0, |file| file.megabytes);
-            return Answer::NeedsHelpers {
-                megabytes: missing.into_iter().map(megabytes).sum(),
-            };
+            return Answer::NeedsHelpers;
         }
         Some(_) => {}
     }
@@ -953,7 +946,6 @@ async fn list_formats(media: &Media, page: VideoPage) -> Answer {
     });
     Answer::Formats {
         formats: formats.collect(),
-        needs_engine: listing.needs_engine && Helper::Deno.file().is_some(),
     }
 }
 
@@ -985,31 +977,6 @@ async fn start_media(engine: &Engine, page: VideoPage, choice: &str) -> Result<R
     engine.start(id).await.map_err(|error| sentence(&error))
 }
 
-fn ask_helpers(media: &std::sync::Arc<Media>, start: bool, engine: bool) -> Answer {
-    let fetch = if start {
-        let wanted = if engine {
-            vec![Helper::Deno]
-        } else {
-            media.missing().unwrap_or_default()
-        };
-        if wanted.is_empty() {
-            return Answer::Done;
-        }
-        media.fetch(wanted)
-    } else {
-        media.fetching()
-    };
-    match &*fetch.borrow() {
-        Fetch::Running { received, size } => Answer::Getting {
-            percent: percent(*received, *size),
-        },
-        Fetch::Failed(message) => Answer::Failed {
-            message: words::sentence(message),
-        },
-        Fetch::Done | Fetch::Idle => Answer::Done,
-    }
-}
-
 /// At most 99, because the last file still has to be unpacked.
 pub fn percent(received: u64, size: u64) -> u32 {
     (received * 100 / size.max(1)).min(99) as u32
@@ -1029,8 +996,11 @@ async fn follow_helpers(media: std::sync::Arc<Media>) {
 
 fn show_helpers(media: &Media) {
     let found = Helper::ALL.map(|helper| (helper, media.helpers().find(helper)));
+    let megabytes = |helper: Helper| helper.file().map_or(0, |file| file.megabytes);
+    let needed = media.missing().unwrap_or_default();
+    let needed = needed.into_iter().map(megabytes).sum();
     let fetch = media.fetching().borrow().clone();
-    ui::run(move |ui| ui.show_helpers(&found, &fetch));
+    ui::run(move |ui| ui.show_helpers(&found, needed, &fetch));
 }
 
 fn usual_folder(settings: &Settings) -> Result<PathBuf, String> {

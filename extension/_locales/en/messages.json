@@ -9,18 +9,16 @@
     "message": "Looking for formats…"
   },
   "needed": {
-    "message": "For videos, Oxihaul uses two free programs: yt-dlp and FFmpeg."
+    "message": "Oxihaul needs two free programs for videos. You get them in Oxihaul, only once."
   },
-  "getThem": {
-    "message": "Get them ($SIZE$ MB)",
-    "placeholders": {
-      "size": {
-        "content": "$1"
-      }
-    }
+  "setUp": {
+    "message": "Open Oxihaul"
+  },
+  "goOn": {
+    "message": "Get the programs in Oxihaul, then come back to this video."
   },
   "getting": {
-    "message": "Getting them: $PERCENT$%",
+    "message": "Oxihaul gets its programs for video: $PERCENT$%",
     "placeholders": {
       "percent": {
         "content": "$1"
@@ -40,12 +38,6 @@
         "content": "$1"
       }
     }
-  },
-  "needsEngine": {
-    "message": "This site has more formats with Deno."
-  },
-  "getEngine": {
-    "message": "Get Deno"
   },
   "units": {
     "message": "KB MB GB TB"
@@ -106,5 +98,8 @@
   },
   "asleep": {
     "message": "Oxihaul isn't running. Click to start it."
+  },
+  "otherVersion": {
+    "message": "This extension needs another version of Oxihaul. Update both."
   }
 }

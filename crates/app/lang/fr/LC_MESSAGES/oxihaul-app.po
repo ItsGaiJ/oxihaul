@@ -600,6 +600,12 @@ msgid "This copy can't replace itself."
 msgstr "Cette copie ne peut pas se remplacer elle-même."
 
 # Video
+msgid "To download videos, Oxihaul needs free programs that come separately."
+msgstr "Pour télécharger des vidéos, Oxihaul a besoin de programmes libres, fournis à part."
+
+msgid "Get them ({} MB)"
+msgstr "Les installer ({} Mo)"
+
 msgid "Get"
 msgstr "Installer"
 

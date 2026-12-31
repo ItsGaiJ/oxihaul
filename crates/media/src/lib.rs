@@ -19,7 +19,7 @@ use std::time::Duration;
 use reqwest::Url;
 use serde::Deserialize;
 use tokio::sync::{OnceCell, Semaphore, watch};
-use tokio::time::{Instant, timeout};
+use tokio::time::{Instant, sleep, timeout};
 
 pub use error::Error;
 pub use formats::{Choice, Kind, Listing, Recipe, Then};
@@ -32,6 +32,11 @@ use run::{Line, Running};
 const REMEMBERED: Duration = Duration::from_secs(5 * 60);
 /// Longest wait for the formats of a page.
 const LONGEST_LOOK: Duration = Duration::from_secs(60);
+/// How long yt-dlp waits for the next page. Starting it takes longer than much of
+/// its work.
+const READY: Duration = Duration::from_secs(5 * 60);
+/// Leaves out what YouTube offers twice, because asking for it takes a while.
+const QUICK: &str = "--extractor-args=youtube:skip=hls,translated_subs";
 /// Pages to look at together. Each one needs a program of its own.
 const LOOKS_AT_ONCE: usize = 2;
 /// Begins the lines about progress, among others that yt-dlp may write.
@@ -47,6 +52,7 @@ pub struct Media {
     helpers: Helpers,
     looks: Semaphore,
     listings: Mutex<HashMap<Page, Remembered>>,
+    ready: Arc<Mutex<Option<Ready>>>,
     fetch: watch::Sender<Fetch>,
 }
 
@@ -64,6 +70,14 @@ pub struct Page {
 struct Remembered {
     at: Instant,
     listing: Arc<OnceCell<Arc<Listing>>>,
+}
+
+/// A yt-dlp that has started, and waits for a link.
+#[derive(Debug)]
+struct Ready {
+    since: Instant,
+    arguments: Vec<String>,
+    running: Running,
 }
 
 /// How far the helper programs are.
@@ -116,6 +130,7 @@ impl Media {
             helpers,
             looks: Semaphore::new(LOOKS_AT_ONCE),
             listings: Mutex::default(),
+            ready: Arc::default(),
             fetch: watch::Sender::default(),
         })
     }
@@ -159,6 +174,8 @@ impl Media {
         }
         let media = self.clone();
         tokio::spawn(async move {
+            // It may be about to get a newer version.
+            media.ready.lock().unwrap().take();
             let mut before = 0;
             let mut end = Fetch::Done;
             for helper in helpers {
@@ -184,6 +201,7 @@ impl Media {
             }
             // There may be more to choose from now.
             media.listings.lock().unwrap().clear();
+            media.ready.lock().unwrap().take();
             media.fetch.send_replace(end);
         });
         self.fetch.subscribe()
@@ -247,26 +265,22 @@ impl Media {
         referer: Option<&str>,
     ) -> Result<Listing, Error> {
         let link = web_link(link)?;
-        let mut arguments = self.arguments(referer);
-        arguments.extend(["--dump-single-json", "--", link.as_str()].map(String::from));
-        let folder = self.helpers.folder();
-        fs::create_dir_all(folder).map_err(|error| Error::Final(error.to_string()))?;
-        let ask = async {
-            let mut running = Running::start(program, folder, &arguments)?;
-            let (mut answer, mut errors) = (String::new(), Vec::new());
-            while let Some(line) = running.next().await {
-                match line {
-                    Line::Out(line) if line.starts_with('{') => answer = line,
-                    Line::Out(_) => {}
-                    Line::Err(line) => keep(&mut errors, line),
-                }
+        let look = async {
+            let quick = self.run(program, &link, referer, true).await;
+            // A live video has nothing else, for example.
+            let missed = match &quick {
+                Ok((_, errors)) => errors.iter().any(|line| {
+                    line.contains("formats have been skipped")
+                        || line.contains("challenge solving failed")
+                }),
+                Err(error) => matches!(error, Error::NothingFound | Error::Final(_)),
+            };
+            if missed && is_youtube(&link) {
+                return self.run(program, &link, referer, false).await;
             }
-            if !running.ended().await?.success() || answer.is_empty() {
-                return Err(error::from_output(&errors));
-            }
-            Ok((answer, errors))
+            quick
         };
-        let (answer, errors) = timeout(LONGEST_LOOK, ask)
+        let (answer, _) = timeout(LONGEST_LOOK, look)
             .await
             .map_err(|_| Error::Temporary("The site takes too long to answer.".into()))??;
         let answer = serde_json::from_str(&answer)
@@ -274,11 +288,85 @@ impl Media {
         let ffmpeg = self.helpers.find(Helper::Ffmpeg).is_some();
         let mut listing = formats::read(&answer, link.as_str(), ffmpeg)?;
         listing.referer = referer.map(String::from);
-        listing.needs_engine = self.helpers.find(Helper::Deno).is_none()
-            && errors
-                .iter()
-                .any(|line| line.to_lowercase().contains("javascript runtime"));
+        self.get_ready(program);
         Ok(listing)
+    }
+
+    /// Asks yt-dlp about a link. Returns its answer, and its warnings.
+    async fn run(
+        &self,
+        program: &Path,
+        link: &Url,
+        referer: Option<&str>,
+        quick: bool,
+    ) -> Result<(String, Vec<String>), Error> {
+        let arguments = self.look_arguments(referer, quick);
+        let ready = self
+            .ready
+            .lock()
+            .unwrap()
+            .take_if(|ready| ready.arguments == arguments && ready.running.is_there());
+        let mut running = match ready {
+            Some(ready) => ready.running,
+            None => Running::waiting(program, &self.folder()?, &arguments)?,
+        };
+        // It has ended already if this fails, and says why.
+        let _ = running.tell(link.as_str());
+        let (mut answer, mut errors) = (String::new(), Vec::new());
+        while let Some(line) = running.next().await {
+            match line {
+                Line::Out(line) if line.starts_with('{') => answer = line,
+                Line::Out(_) => {}
+                Line::Err(line) => keep(&mut errors, line),
+            }
+        }
+        if !running.ended().await?.success() || answer.is_empty() {
+            return Err(error::from_output(&errors));
+        }
+        Ok((answer, errors))
+    }
+
+    /// Starts yt-dlp for the next page, because one often follows another. It
+    /// doesn't go online before it has a link.
+    fn get_ready(&self, program: &Path) {
+        let arguments = self.look_arguments(None, true);
+        let started = self
+            .folder()
+            .and_then(|folder| Running::waiting(program, &folder, &arguments));
+        let Ok(running) = started else {
+            return;
+        };
+        let since = Instant::now();
+        *self.ready.lock().unwrap() = Some(Ready {
+            since,
+            arguments,
+            running,
+        });
+        let ready = Arc::downgrade(&self.ready);
+        tokio::spawn(async move {
+            sleep(READY).await;
+            if let Some(ready) = ready.upgrade() {
+                let mut ready = ready.lock().unwrap();
+                // Another one may wait there by now.
+                drop(ready.take_if(|ready| ready.since == since));
+            }
+        });
+    }
+
+    fn folder(&self) -> Result<PathBuf, Error> {
+        let folder = self.helpers.folder();
+        fs::create_dir_all(folder).map_err(|error| Error::Final(error.to_string()))?;
+        Ok(folder.to_owned())
+    }
+
+    /// The link itself comes later, so the program can start before it's known.
+    fn look_arguments(&self, referer: Option<&str>, quick: bool) -> Vec<String> {
+        let mut arguments = self.arguments(referer);
+        if quick {
+            arguments.push(QUICK.into());
+        }
+        arguments.extend(["--dump-single-json", "--batch-file=-"].map(String::from));
+        arguments
     }
 
     /// What every call needs. The user's own settings for yt-dlp don't count,
@@ -432,6 +520,14 @@ fn web_link(link: &str) -> Result<Url, Error> {
         .ok_or(Error::NothingFound)
 }
 
+fn is_youtube(link: &Url) -> bool {
+    let host = link.host_str().unwrap_or_default();
+    ["youtube.com", "youtu.be", "youtube-nocookie.com"]
+        .iter()
+        .filter_map(|site| host.strip_suffix(site))
+        .any(|rest| rest.is_empty() || rest.ends_with('.'))
+}
+
 fn keep(lines: &mut Vec<String>, line: String) {
     if lines.len() == KEPT_LINES {
         lines.remove(0);
@@ -492,5 +588,18 @@ impl Tally {
             Some(known)
         };
         Some(Step::Received { bytes, size })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn knows_youtube() {
+        let is = |link: &str| is_youtube(&Url::parse(link).unwrap());
+        assert!(is("https://www.youtube.com/watch?v=a"));
+        assert!(is("https://youtu.be/a") && is("https://www.youtube-nocookie.com/embed/a"));
+        assert!(!is("https://notyoutube.com/") && !is("https://youtube.com.a.test/"));
     }
 }

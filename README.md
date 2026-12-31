@@ -76,11 +76,11 @@ Hold **Alt** while clicking a link to leave that one download to Firefox.
 
 ### Video
 
-The first time you point at the button on a video, Oxihaul offers to download two free
-programs that do the work: [yt-dlp](https://github.com/yt-dlp/yt-dlp) and
-[FFmpeg](https://ffmpeg.org), about 120 MB together. A third one,
-[Deno](https://deno.com), is optional and finds more formats on YouTube. Oxihaul gets them
-from their projects' releases on GitHub, and only runs them if their checksums match.
+Videos need two free programs that do the work: [yt-dlp](https://github.com/yt-dlp/yt-dlp)
+and [FFmpeg](https://ffmpeg.org), about 120 MB together. Open **Settings**, then **Video**,
+and choose **Get them** once. A third one, [Deno](https://deno.com), is optional and finds
+more formats on YouTube. Oxihaul gets them from their projects' releases on GitHub, and only
+runs them if their checksums match.
 
 Video sites change often. If one stops working, open **Settings**, then **Video**, and
 update yt-dlp there. Videos that need an account don't work.

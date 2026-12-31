@@ -35,12 +35,18 @@ fn main() {
 }
 
 fn run(arguments: &[String]) -> Result<()> {
-    let end = arguments.iter().position(|argument| argument == "--");
-    let end = end.ok_or("there must be -- before the link")?;
-    let [link] = &arguments[end + 1..] else {
-        return Err("there must be one link".into());
+    let mut line = String::new();
+    let (options, link) = if arguments.iter().any(|one| one == "--batch-file=-") {
+        std::io::stdin().read_line(&mut line)?;
+        (arguments, line.trim_end())
+    } else {
+        let end = arguments.iter().position(|argument| argument == "--");
+        let end = end.ok_or("there must be -- before the link")?;
+        let [link] = &arguments[end + 1..] else {
+            return Err("there must be one link".into());
+        };
+        (&arguments[..end], link.as_str())
     };
-    let options = &arguments[..end];
     let has = |name: &str| options.iter().any(|option| option == name);
     let value = |name: &str| {
         options
@@ -64,9 +70,7 @@ fn run(arguments: &[String]) -> Result<()> {
         if let Some(error) = info["stand_in_error"].as_str() {
             return Err(error.into());
         }
-        if value("--js-runtimes").is_none() {
-            eprintln!("WARNING: No supported JavaScript runtime could be found.");
-        }
+        eprintln!("WARNING: As if something were missing.");
         println!("{info}");
         return Ok(());
     }

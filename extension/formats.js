@@ -93,42 +93,33 @@ function oxihaulFormats(list, listen, started) {
     return answer;
   }
 
-  async function show(page) {
-    fill(note(text("looking")));
+  async function show(page, again = false) {
+    if (!again) {
+      fill(note(text("looking")));
+    }
     const answer = await ask({ type: "list_formats", ...page });
     if (answer?.type === "needs_helpers") {
-      const get = make("button", "main", text("getThem", String(answer.megabytes)));
-      listen(get, "click", () => fetch(page, false));
-      fill(note(text("needed")), get);
+      const open = make("button", "main", text("setUp"));
+      open.type = "button";
+      listen(open, "click", async () => {
+        if (await ask({ type: "set_up_video" })) {
+          fill(note(text("goOn")));
+        }
+      });
+      fill(note(text("needed")), open);
     } else if (answer?.type === "getting") {
-      await follow(page, answer);
+      // The user has asked Oxihaul for them already.
+      fill(note(text("getting", String(answer.percent))));
+      await new Promise((resolve) => setTimeout(resolve, ASKING));
+      if (!stopped) {
+        await show(page, true);
+      }
     } else if (answer?.type === "formats") {
       showFormats(page, answer);
     }
   }
 
-  /** Gets the programs that do the work, then shows the formats. */
-  async function fetch(page, engine) {
-    await follow(page, await ask({ type: "get_helpers", start: true, engine }));
-  }
-
-  /** Shows how far the programs are, until they are there. */
-  async function follow(page, first) {
-    let answer = first;
-    while (answer?.type === "getting") {
-      fill(note(text("getting", String(answer.percent))));
-      await new Promise((resolve) => setTimeout(resolve, ASKING));
-      if (stopped) {
-        return;
-      }
-      answer = await ask({ type: "get_helpers", start: false, engine: false });
-    }
-    if (answer) {
-      await show(page);
-    }
-  }
-
-  function showFormats(page, { formats, needs_engine: needsEngine }) {
+  function showFormats(page, { formats }) {
     const lines = [];
     const add = (title, kinds) => {
       const some = formats.filter((format) => kinds.includes(format.kind));
@@ -146,13 +137,6 @@ function oxihaulFormats(list, listen, started) {
     };
     add(text("video"), ["video"]);
     add(text("audioOnly"), ["audio", "mp3"]);
-    if (needsEngine) {
-      const get = make("button", "item");
-      get.type = "button";
-      get.append(make("span", "", text("getEngine")));
-      listen(get, "click", () => fetch(page, true));
-      lines.push(make("div", "group", text("needsEngine")), get);
-    }
     fill(...lines);
   }
 

@@ -143,11 +143,6 @@ fn serve_one(mut stream: Stream, commands: &UnboundedSender<Command>) -> io::Res
         Request::StartMedia { page, choice } => {
             wait(commands, |reply| Command::StartMedia(page, choice, reply))
         }
-        Request::GetHelpers { start, engine } => wait(commands, |reply| Command::AskHelpers {
-            start,
-            engine,
-            reply,
-        }),
         Request::Site(site) => wait(commands, |reply| Command::Site(site, reply)),
         Request::ScanPage(part) => wait(commands, |reply| Command::ScanPage(part, reply)),
         Request::ScanLink(link) => wait(commands, |reply| Command::ScanLink(link, reply)),

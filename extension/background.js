@@ -3,7 +3,7 @@
 "use strict";
 
 const BRIDGE = "oxihaul";
-const VERSION = 1;
+const VERSION = 2;
 
 /** Longest wait for Oxihaul, which may have to start first. */
 const PATIENCE = 12_000;
@@ -135,6 +135,11 @@ async function attempt(work) {
   }
 }
 
+/** An answer for someone who can see it. */
+function failed(error) {
+  return { type: "failed", message: browser.i18n.getMessage(error.text ?? "noAnswer") };
+}
+
 /** Does what someone chose in the window of the toolbar button. */
 async function answerPopup(message) {
   switch (message.type) {
@@ -144,7 +149,7 @@ async function answerPopup(message) {
         return await talk([{ type: "site", url, left }], PATIENCE, start ? "hello" : "knock");
       } catch (error) {
         console.info(`No answer about a site: ${error.message}`);
-        return undefined;
+        return failed(error);
       }
     }
     case "scan": {
@@ -316,8 +321,8 @@ async function askAboutVideo(message, sender) {
     case "start_media":
       request = { type: "start_media", page: page(message.page), choice: message.choice };
       break;
-    case "get_helpers":
-      request = { type: "get_helpers", start: message.start, engine: message.engine };
+    case "set_up_video":
+      request = { type: "set_up_video" };
       break;
     default:
       return undefined;
@@ -326,7 +331,7 @@ async function askAboutVideo(message, sender) {
     return await talk([request], LONG_PATIENCE);
   } catch (error) {
     console.info(`No answer about a video: ${error.message}`);
-    return undefined;
+    return failed(error);
   }
 }
 
@@ -479,7 +484,12 @@ async function talk(requests, patience, greeting = "hello") {
       return hello;
     }
     if (hello.type !== "hello" || hello.version !== VERSION) {
-      throw new Error(hello.message ?? "this version of Oxihaul doesn't fit");
+      const error = new Error(hello.message ?? "this version of Oxihaul doesn't fit");
+      // The first version didn't know the other greeting.
+      if (hello.type === "hello" || greeting === "knock") {
+        error.text = "otherVersion";
+      }
+      throw error;
     }
     let answer;
     for (const request of requests) {

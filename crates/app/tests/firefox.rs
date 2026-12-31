@@ -17,7 +17,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use oxihaul_engine::{Config, Download, Engine, Settings, State};
 use oxihaul_media::Helper;
-use oxihaul_protocol::{Answer, EXTENSION, Request, read, write};
+use oxihaul_protocol::{Answer, EXTENSION, Request, VERSION, read, write};
 use oxihaul_test_server::{Behaviour, TestServer};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -816,8 +816,50 @@ async fn the_popup_decides_what_is_caught() {
     assert_eq!(firefox.in_popup(shown), "catch open");
     close(&mut firefox);
 
-    // Looking doesn't start Oxihaul, but a click on the site does.
+    // An older Oxihaul is running.
     firefox.go(&page);
+    let old = oxihaul_platform::listen(&test.data_dir()).unwrap();
+    firefox.open_popup();
+    let mut asked = old.accept().unwrap();
+    assert_eq!(read::<Request>(&mut asked).unwrap(), Request::Knock);
+    write(&mut asked, &Answer::Hello { version: 1 }).unwrap();
+    let update = "This extension needs another version of Oxihaul. Update both.";
+    says(&mut firefox, "where", update);
+    close(&mut firefox);
+    drop(asked);
+
+    // Without the programs for video, the menu only leads to Oxihaul.
+    let app = std::thread::spawn(move || {
+        loop {
+            let mut asked = old.accept().unwrap();
+            let answer = match read(&mut asked).unwrap() {
+                Request::Site(_) => Answer::Site {
+                    site: "127.0.0.1".into(),
+                    left: false,
+                },
+                Request::ListFormats(_) => Answer::NeedsHelpers,
+                Request::SetUpVideo => {
+                    write(&mut asked, &Answer::Done).unwrap();
+                    return;
+                }
+                _ => Answer::Hello { version: VERSION },
+            };
+            write(&mut asked, &answer).unwrap();
+        }
+    });
+    firefox.open_popup();
+    site_is(&mut firefox, "true");
+    click(&mut firefox, "video");
+    let needed = "Oxihaul needs two free programs for videos. You get them in Oxihaul, only once.";
+    says(&mut firefox, "formats", &format!("{needed}Open Oxihaul"));
+    firefox.popup_picture("popup-needed");
+    firefox.in_popup("document.querySelector('#formats .main').click()");
+    let go_on = "Get the programs in Oxihaul, then come back to this video.";
+    says(&mut firefox, "formats", go_on);
+    app.join().unwrap();
+    close(&mut firefox);
+
+    // Looking doesn't start Oxihaul, but a click on the site does.
     firefox.open_popup();
     says(
         &mut firefox,

@@ -1515,7 +1515,9 @@ async fn a_video_can_fail() {
     let mut other = new.clone();
     other.media.as_mut().unwrap().formats = "x".into();
     assert_failed(&test.begin(other).await.ended().await, Problem::Server);
-    fs::remove_dir_all(test.config.data_dir.join("helpers")).unwrap();
+    // The program itself may be running, to be ready for the next page.
+    let found = test.config.data_dir.join("helpers").join("yt-dlp.json");
+    fs::remove_file(found).unwrap();
     // On other systems, an installed one could take its place.
     if test.engine.media().helpers().find(Helper::YtDlp).is_none() {
         let failed = test.begin(new).await.ended().await;

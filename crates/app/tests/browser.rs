@@ -9,7 +9,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use oxihaul_engine::{Config, Engine, Problem, Settings, SiteRule, State};
-use oxihaul_media::Helper;
+use oxihaul_media::{Fetch, Helper, Media};
 use oxihaul_platform::{PretendBrowser, Stream};
 use oxihaul_protocol::{
     Answer, BrowserDownload, FormatKind, Request, SiteChoice, VERSION, VideoPage, read, write,
@@ -439,7 +439,7 @@ async fn a_video_is_chosen_from_a_list() {
     test.start_app();
     let page = video_page(&test);
     let answer = test.ask(&Request::ListFormats(page.clone()));
-    let Answer::Formats { formats, .. } = answer else {
+    let Answer::Formats { formats } = answer else {
         panic!("{answer:?}");
     };
     let ids: Vec<_> = formats.iter().map(|format| format.id.as_str()).collect();
@@ -478,8 +478,7 @@ async fn the_programs_for_video_come_only_when_asked() {
     let page = video_page(&test);
     let answer = test.ask(&Request::ListFormats(page));
     // On other systems, installed ones could take their place.
-    if let Answer::NeedsHelpers { megabytes } = answer {
-        assert!((20..300).contains(&megabytes));
+    if answer == Answer::NeedsHelpers {
         assert!(!test.data_dir().join("helpers").exists());
     } else {
         assert!(matches!(
@@ -487,11 +486,10 @@ async fn the_programs_for_video_come_only_when_asked() {
             Answer::Formats { .. } | Answer::Failed { .. }
         ));
     }
-    let look = Request::GetHelpers {
-        start: false,
-        engine: false,
-    };
-    assert_eq!(test.ask(&look), Answer::Done);
+    // This only shows the settings.
+    assert_eq!(test.ask(&Request::SetUpVideo), Answer::Done);
+    sleep(Duration::from_secs(1));
+    assert!(!test.data_dir().join("helpers").exists());
 }
 
 /// Gets the real programs and downloads a real video. Set `OXIHAUL_TEST_VIDEO`
@@ -509,23 +507,11 @@ async fn a_video_from_a_real_site() {
     let start = Instant::now();
     let mut answer = test.ask(&Request::ListFormats(page.clone()));
     println!("{answer:?}");
-    if matches!(answer, Answer::NeedsHelpers { .. }) {
-        let mut get = Request::GetHelpers {
-            start: true,
-            engine: false,
-        };
-        loop {
-            match test.ask(&get) {
-                Answer::Getting { percent } => print!("{percent}% "),
-                Answer::Done => break,
-                other => panic!("{other:?}"),
-            }
-            get = Request::GetHelpers {
-                start: false,
-                engine: false,
-            };
-            sleep(Duration::from_secs(1));
-        }
+    if answer == Answer::NeedsHelpers {
+        let media = Media::new(&test.data_dir());
+        let mut fetch = media.fetch(media.missing().unwrap());
+        let end = fetch.wait_for(|now| !matches!(now, Fetch::Running { .. }));
+        assert_eq!(*end.await.unwrap(), Fetch::Done);
         println!("programs after {:?}", start.elapsed());
         answer = test.ask(&Request::ListFormats(page.clone()));
     }

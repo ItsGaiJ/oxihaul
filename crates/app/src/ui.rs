@@ -322,6 +322,12 @@ impl Ui {
                     };
                 }
             }
+            Request::SetUpVideo => {
+                self.open_settings();
+                if let Some(open) = &*self.settings_window.borrow() {
+                    open.main.set_tab(VIDEO_TAB);
+                }
+            }
             Request::Close => self.close(),
             Request::PauseAll => self.send(Command::PauseAll),
             Request::ResumeAll => self.send(Command::ResumeAll),
@@ -340,7 +346,6 @@ impl Ui {
             | Request::AddDownload(_)
             | Request::ListFormats(_)
             | Request::StartMedia { .. }
-            | Request::GetHelpers { .. }
             | Request::ScanPage(_)
             | Request::ScanLink(_) => {
                 return Answer::Failed {
@@ -1105,7 +1110,14 @@ impl Ui {
             self.show_known_news();
             self.send(Command::ShowHelpers);
             if let Some(SettingsOpen { main, .. }) = &*self.settings_window.borrow() {
-                self.show_over_main(main, main.get_wanted_width(), main.get_wanted_height());
+                let (width, height) = (main.get_wanted_width(), main.get_wanted_height());
+                if self.window.borrow().is_some() {
+                    self.show_over_main(main, width, height);
+                } else {
+                    // As when the browser asks for them.
+                    let wanted = |ui: &Self| ui.settings_window.borrow().is_some();
+                    self.show_in_middle(main, (width, height), wanted, |_| {});
+                }
             }
         }
         if let Some(open) = &*self.settings_window.borrow() {
@@ -1196,6 +1208,11 @@ impl Ui {
                 ui.show_problem("");
                 ui.send(Command::GetHelper(*helper));
             }
+        }));
+
+        main.on_get_needed(self.action(|ui| {
+            ui.show_problem("");
+            ui.send(Command::GetNeededHelpers);
         }));
 
         main.on_check_update(self.action(|ui| {
@@ -1389,8 +1406,9 @@ impl Ui {
     }
 
     /// Shows which of the programs for video are there. `found` has all of them,
-    /// in their usual order.
-    pub fn show_helpers(&self, found: &[(Helper, Option<Found>)], fetch: &Fetch) {
+    /// in their usual order. `needed` is how many megabytes are missing before any
+    /// video can be downloaded.
+    pub fn show_helpers(&self, found: &[(Helper, Option<Found>)], needed: u32, fetch: &Fetch) {
         let open = self.settings_window.borrow();
         let Some(SettingsOpen { main, .. }) = &*open else {
             return;
@@ -1410,6 +1428,7 @@ impl Ui {
             })
             .collect();
         main.set_programs(ModelRc::from(programs.as_slice()));
+        main.set_needed(i32::try_from(needed).unwrap_or(0));
         main.set_getting(match fetch {
             Fetch::Running { received, size } => {
                 i32::try_from(percent(*received, *size)).unwrap_or(0)

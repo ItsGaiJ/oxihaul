@@ -1,6 +1,6 @@
 //! Runs yt-dlp and reads what it says.
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
@@ -21,6 +21,7 @@ pub enum Line {
 }
 
 /// A program and everything that it started. Dropping this stops all of it.
+#[derive(Debug)]
 pub struct Running {
     child: Child,
     group: Option<Group>,
@@ -30,11 +31,25 @@ pub struct Running {
 impl Running {
     /// Starts a program in a folder, without a window.
     pub fn start(program: &Path, folder: &Path, arguments: &[String]) -> Result<Self, Error> {
+        Self::with(program, folder, arguments, Stdio::null())
+    }
+
+    /// The same for a program that waits for what [`Self::tell`] says.
+    pub fn waiting(program: &Path, folder: &Path, arguments: &[String]) -> Result<Self, Error> {
+        Self::with(program, folder, arguments, Stdio::piped())
+    }
+
+    fn with(
+        program: &Path,
+        folder: &Path,
+        arguments: &[String],
+        input: Stdio,
+    ) -> Result<Self, Error> {
         let mut command = Command::new(program);
         command
             .args(arguments)
             .current_dir(folder)
-            .stdin(Stdio::null())
+            .stdin(input)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let (mut child, group) = oxihaul_platform::start_group(&mut command)
@@ -52,6 +67,18 @@ impl Running {
             group: Some(group),
             lines,
         })
+    }
+
+    pub fn is_there(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// Writes what the program waits for, and that nothing else comes.
+    pub fn tell(&mut self, text: &str) -> io::Result<()> {
+        match self.child.stdin.take() {
+            Some(mut input) => writeln!(input, "{text}"),
+            None => Ok(()),
+        }
     }
 
     /// The next line, or `None` once the program says nothing more.

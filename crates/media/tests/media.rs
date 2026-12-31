@@ -72,7 +72,6 @@ async fn lists_and_downloads() {
 
     let listing = media.list(&page(link.clone())).await.unwrap();
     assert_eq!(listing.title, "Clip");
-    assert!(listing.needs_engine);
     let again = media.list(&page(link.clone())).await.unwrap();
     assert_eq!(listing, again);
     assert_eq!(server.stats("/watch").requests.len(), 1, "it's remembered");
@@ -104,6 +103,31 @@ async fn lists_and_downloads() {
         assert!(fs::read(&file).unwrap() == expected, "{choice}");
         assert_eq!(fs::read_dir(work.path()).unwrap().count(), 1, "{choice}");
     }
+}
+
+#[tokio::test]
+async fn is_ready_for_the_next_page() {
+    let server = TestServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    oxihaul_stand_in::install(dir.path(), &[Helper::YtDlp, Helper::Ffmpeg]);
+    let media = Media::new(dir.path());
+    let link = add_video(&server);
+    let look = async |number: u32, referer: Option<&str>| {
+        let page = Page {
+            referer: referer.map(String::from),
+            ..page(format!("{link}?{number}"))
+        };
+        media.list(&page).await
+    };
+    look(1, None).await.unwrap();
+    // From now on, only one that runs already can work.
+    let program = media.helpers().find(Helper::YtDlp).unwrap().program;
+    fs::rename(&program, program.with_extension("old")).unwrap();
+    fs::write(&program, "not a program").unwrap();
+    // It can't be told about the page around another.
+    assert!(look(2, Some("http://a.test/")).await.is_err());
+    assert_eq!(look(3, None).await.unwrap().title, "Clip");
+    assert!(look(4, None).await.is_err());
 }
 
 #[tokio::test]

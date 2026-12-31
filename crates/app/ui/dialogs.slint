@@ -333,6 +333,8 @@ export component SettingsWindow inherits SmallWindow {
 
     // yt-dlp, FFmpeg and Deno.
     in property <[Program]> programs;
+    // Megabytes that are missing before any video can be downloaded.
+    in property <int> needed;
     // How many percent of one of them are here, or -1.
     in property <int> getting: -1;
     // Whether one of them was just brought up to date.
@@ -372,6 +374,7 @@ export component SettingsWindow inherits SmallWindow {
     callback save-site;
     callback remove-site;
     callback get-program(int);
+    callback get-needed;
     callback check-update;
     callback install-update;
     callback open-news;
@@ -740,6 +743,27 @@ export component SettingsWindow inherits SmallWindow {
         if root.tab == 4: VerticalLayout {
             alignment: start;
             spacing: 8px;
+            if root.needed > 0: HorizontalLayout {
+                spacing: 10px;
+                Hint {
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                    text: @tr("To download videos, Oxihaul needs free programs that come separately.");
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    Button {
+                        text: @tr("Get them ({} MB)", root.needed);
+                        primary: true;
+                        enabled: root.getting < 0;
+                        clicked => {
+                            root.get-needed();
+                        }
+                    }
+                }
+            }
+
             for program[index] in root.programs: HorizontalLayout {
                 spacing: 10px;
                 VerticalLayout {

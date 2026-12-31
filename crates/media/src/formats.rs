@@ -22,8 +22,6 @@ pub struct Listing {
     pub link: String,
     pub referer: Option<String>,
     pub choices: Vec<Choice>,
-    /// The site has more to offer once there is a JavaScript engine.
-    pub needs_engine: bool,
 }
 
 impl Listing {
@@ -317,7 +315,6 @@ pub fn read(answer: &Value, link: &str, ffmpeg: bool) -> Result<Listing, Error> 
         link: link.into(),
         referer: None,
         choices,
-        needs_engine: false,
     })
 }
 
