@@ -70,5 +70,41 @@
   },
   "protectedPage": {
     "message": "Firefox n’autorise pas les extensions à lire cette page."
+  },
+  "downloadLink": {
+    "message": "Télécharger ce lien"
+  },
+  "downloadImage": {
+    "message": "Télécharger cette image"
+  },
+  "downloadVideo": {
+    "message": "Télécharger cette vidéo"
+  },
+  "downloadSound": {
+    "message": "Télécharger ce son"
+  },
+  "catching": {
+    "message": "Intercepter les téléchargements"
+  },
+  "onThisSite": {
+    "message": "Sur ce site"
+  },
+  "on": {
+    "message": "Activé"
+  },
+  "off": {
+    "message": "Désactivé"
+  },
+  "offHere": {
+    "message": "Désactivé sur ce site"
+  },
+  "pageVideo": {
+    "message": "Télécharger la vidéo de cette page"
+  },
+  "openApp": {
+    "message": "Ouvrir Oxihaul"
+  },
+  "asleep": {
+    "message": "Oxihaul n’est pas lancé. Cliquez pour le lancer."
   }
 }

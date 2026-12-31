@@ -1,0 +1,93 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Oxihaul</title>
+    <style>
+      :root { color-scheme: light dark; }
+      [hidden] { display: none !important; }
+      body {
+        width: 236px; margin: 0; padding: 8px; background: var(--window);
+        user-select: none; -moz-user-select: none;
+      }
+      header { display: flex; align-items: center; gap: 8px; padding: 0 8px; }
+      header img { width: 16px; height: 16px; }
+      h1 { flex: 1; margin: 0; font: inherit; font-weight: 600; }
+      #state { color: var(--muted); font-size: 11px; }
+      .card {
+        margin-top: 6px; padding: 2px; border-radius: 8px;
+        background: var(--popup); border: 1px solid var(--border);
+      }
+      .row {
+        display: flex; align-items: center; gap: 8px; width: 100%;
+        min-height: 28px; padding: 4px 8px; border-radius: 6px;
+        background: none; text-align: left;
+      }
+      .row:hover, .row:focus-visible { background: var(--hover); }
+      .row > span:first-of-type { flex: 1; min-width: 0; }
+      .row svg {
+        flex: none; width: 16px; height: 16px; fill: none; stroke: var(--muted);
+        stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round;
+      }
+      small {
+        display: block; color: var(--muted); font-size: 11px; font-weight: 400;
+        overflow-wrap: anywhere;
+      }
+      .switch {
+        flex: none; width: 28px; height: 16px; padding: 2px;
+        border-radius: 8px; background: var(--switch);
+      }
+      .switch::after {
+        content: ""; display: block; width: 12px; height: 12px;
+        border-radius: 50%; background: #fff;
+      }
+      [aria-checked="true"] .switch { background: var(--accent); }
+      [aria-checked="true"] .switch::after { margin-left: 12px; }
+      /* It makes no difference while nothing is caught at all. */
+      .off #site .switch { background: var(--switch); }
+      /* Not known yet, or not at all. */
+      #site:not([aria-checked]) .switch { visibility: hidden; }
+      #formats { max-height: 300px; overflow-y: auto; }
+    </style>
+  </head>
+  <body class="look">
+    <header>
+      <img id="icon" src="icon.svg" alt="" />
+      <h1>Oxihaul</h1>
+      <span id="state" role="status"></span>
+    </header>
+    <div class="card">
+      <button id="catch" class="row" type="button" role="switch">
+        <span data-text="catching"></span>
+        <span class="switch"></span>
+      </button>
+      <button id="site" class="row" type="button" hidden>
+        <span><span data-text="onThisSite"></span><small id="where"></small></span>
+        <span class="switch"></span>
+      </button>
+    </div>
+    <div id="actions" class="card">
+      <button id="video" class="row" type="button" hidden>
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M2.5 3.5h11v9h-11zM6.8 6v4L10 8z" />
+        </svg>
+        <span data-text="pageVideo"></span>
+      </button>
+      <button id="scan" class="row" type="button" hidden>
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M7 11.5a4.5 4.5 0 1 0 0-9 4.5 4.5 0 0 0 0 9zM10.3 10.3l3.2 3.2" />
+        </svg>
+        <span data-text="scanPage"></span>
+      </button>
+      <button id="open" class="row" type="button">
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M2.5 3.5h11v9h-11zM2.5 6.5h11" />
+        </svg>
+        <span data-text="openApp"></span>
+      </button>
+    </div>
+    <div id="formats" class="card" hidden></div>
+    <script src="formats.js"></script>
+    <script src="popup.js"></script>
+  </body>
+</html>

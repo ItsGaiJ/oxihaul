@@ -49,7 +49,34 @@ let skipUntil = 0;
 /** The name that a page gave to the link clicked last. */
 let named = { until: 0 };
 
+/** Whether to catch downloads, as chosen in the window of the toolbar button. */
+let catching = browser.storage.local.get({ catching: true }).then(
+  (saved) => saved.catching,
+  () => true,
+);
+showCatching();
+browser.storage.onChanged.addListener((changes) => {
+  if (changes.catching) {
+    catching = Promise.resolve(changes.catching.newValue ?? true);
+    showCatching();
+  }
+});
+
+/** Makes the toolbar button grey while nothing is caught. */
+async function showCatching() {
+  const on = await catching;
+  browser.browserAction.setIcon({ path: on ? "icon.svg" : "icon-off.svg" });
+  browser.browserAction.setTitle({
+    title: on ? "Oxihaul" : `Oxihaul: ${browser.i18n.getMessage("off")}`,
+  });
+}
+
 browser.runtime.onMessage.addListener((message, sender) => {
+  if (message.popup) {
+    // Pages have no say in this.
+    const own = sender.url === browser.runtime.getURL("popup.html");
+    return own ? answerPopup(message.popup) : undefined;
+  }
   if (message.video) {
     return askAboutVideo(message.video, sender);
   }
@@ -62,7 +89,12 @@ browser.runtime.onMessage.addListener((message, sender) => {
   return undefined;
 });
 
+// Firefox puts these into a menu with the name of the extension.
 for (const [id, contexts] of [
+  ["downloadLink", ["link"]],
+  ["downloadImage", ["image"]],
+  ["downloadVideo", ["video"]],
+  ["downloadSound", ["audio"]],
   ["scanPage", ["page", "frame", "image", "video", "audio"]],
   ["scanLink", ["link"]],
   ["scanSelection", ["selection"]],
@@ -72,27 +104,59 @@ for (const [id, contexts] of [
     title: browser.i18n.getMessage(id),
     contexts,
     documentUrlPatterns: PAGES.urls,
-    ...(id === "scanLink" && { targetUrlPatterns: PAGES.urls }),
+    ...((id === "scanLink" || id.startsWith("download")) && {
+      targetUrlPatterns: PAGES.urls,
+    }),
   });
 }
 
-browser.menus.onClicked.addListener(async (info, tab) => {
+browser.menus.onClicked.addListener((info, tab) => {
+  if (info.menuItemId.startsWith("download")) {
+    attempt(download(info, tab));
+  } else if (info.menuItemId === "scanLink") {
+    attempt(scanLink(info, tab));
+  } else {
+    attempt(scanPage(info, tab));
+  }
+});
+
+/** Waits for something that someone chose, and says so if it doesn't work. */
+async function attempt(work) {
   try {
-    if (info.menuItemId === "scanLink") {
-      await scanLink(info, tab);
-    } else {
-      await scanPage(info, tab);
-    }
+    await work;
   } catch (error) {
-    console.info(`A page wasn't scanned: ${error.message}`);
-    // Someone is waiting for a window that won't come.
+    console.info(`Oxihaul couldn't do it: ${error.message}`);
+    // Someone is waiting for something that won't come.
     browser.notifications.create({
       type: "basic",
       title: "Oxihaul",
-      message: browser.i18n.getMessage(error.text ?? "noAnswer"),
+      message: error.reason || browser.i18n.getMessage(error.text ?? "noAnswer"),
     });
   }
-});
+}
+
+/** Does what someone chose in the window of the toolbar button. */
+async function answerPopup(message) {
+  switch (message.type) {
+    case "site": {
+      const { url, left, start } = message;
+      try {
+        return await talk([{ type: "site", url, left }], PATIENCE, start ? "hello" : "knock");
+      } catch (error) {
+        console.info(`No answer about a site: ${error.message}`);
+        return undefined;
+      }
+    }
+    case "scan": {
+      const tab = await browser.tabs.get(message.tab);
+      return attempt(scanPage({ menuItemId: "scanPage" }, tab));
+    }
+    case "open":
+      return attempt(deliver([{ type: "show" }]));
+    default:
+      return undefined;
+  }
+}
 
 browser.tabs.onCreated.addListener((tab) => {
   if (tab.openerTabId !== undefined) {
@@ -169,6 +233,9 @@ function isDownload({ method, statusCode, responseHeaders }) {
 }
 
 async function handOver(response) {
+  if (!(await catching)) {
+    return {};
+  }
   const headers = sent.get(response.requestId);
   const download = {
     type: "add_download",
@@ -180,6 +247,9 @@ async function handOver(response) {
     file_name: suggestedName(response),
     disposition: header(response.responseHeaders, "content-disposition"),
     size: size(response.responseHeaders),
+    // Only for the rules in Oxihaul: the site in the tab, also for a file from
+    // another one.
+    shown_url: origin(response.frameAncestors?.at(-1)?.url ?? response.originUrl),
   };
   try {
     await offer(download);
@@ -193,6 +263,10 @@ async function handOver(response) {
     browser.tabs.remove(response.tabId).catch(() => {});
   }
   return { cancel: true };
+}
+
+function origin(url) {
+  return url && new URL(url).origin;
 }
 
 /** The name from the page, when Firefox would use it too. */
@@ -254,6 +328,37 @@ async function askAboutVideo(message, sender) {
     console.info(`No answer about a video: ${error.message}`);
     return undefined;
   }
+}
+
+/** Downloads the link, picture, video or sound that someone chose. */
+async function download(info, tab) {
+  const url = info.menuItemId === "downloadLink" ? info.linkUrl : info.srcUrl;
+  await deliver([
+    {
+      type: "add_download",
+      ...(await visitor(url, tab)),
+      page_url: referrer(info.frameUrl ?? info.pageUrl, url),
+      // The rules are for downloads that nobody chose this way.
+      chosen: true,
+    },
+  ]);
+}
+
+/** What Firefox usually tells a server about the page that its link is on. */
+function referrer(page, url) {
+  const from = new URL(page);
+  const to = new URL(url);
+  const isSafe = from.protocol === "http:" || to.protocol === "https:";
+  if (!/^https?:$/.test(from.protocol) || !isSafe) {
+    return undefined;
+  }
+  if (from.origin !== to.origin) {
+    return `${from.origin}/`;
+  }
+  from.username = "";
+  from.password = "";
+  from.hash = "";
+  return from.href;
 }
 
 /** Sends every link on a page to Oxihaul, which opens a window with the files. */
@@ -336,15 +441,19 @@ function split(links) {
 async function deliver(requests) {
   const answer = await talk(requests, SCAN_PATIENCE);
   if (answer.type !== "done") {
-    throw new Error(answer.message ?? "Oxihaul is closing");
+    const error = new Error(answer.message ?? "Oxihaul is closing");
+    // Oxihaul says it in the user's language.
+    error.reason = answer.message;
+    throw error;
   }
 }
 
 /**
  * Asks Oxihaul several things, one after the other, and gives back the last answer.
- * Fails if it doesn't answer in time.
+ * Fails if it doesn't answer in time. With "knock" as the greeting, Oxihaul doesn't
+ * start for this, and the answer can be "asleep".
  */
-async function talk(requests, patience) {
+async function talk(requests, patience, greeting = "hello") {
   const port = browser.runtime.connectNative(BRIDGE);
   let timer;
   const stopped = new Promise((_, reject) => {
@@ -365,7 +474,10 @@ async function talk(requests, patience) {
     return Promise.race([answer, stopped]);
   };
   try {
-    const hello = await ask({ type: "hello" });
+    const hello = await ask({ type: greeting });
+    if (hello.type === "asleep") {
+      return hello;
+    }
     if (hello.type !== "hello" || hello.version !== VERSION) {
       throw new Error(hello.message ?? "this version of Oxihaul doesn't fit");
     }

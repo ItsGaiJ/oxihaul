@@ -4,6 +4,16 @@
   "version": "0.1.0",
   "description": "__MSG_description__",
   "default_locale": "en",
+  "icons": {
+    "64": "icon.svg"
+  },
+  "browser_action": {
+    "default_title": "Oxihaul",
+    "default_icon": "icon.svg",
+    "default_popup": "popup.html",
+    "default_area": "navbar",
+    "browser_style": false
+  },
   "browser_specific_settings": {
     "gecko": {
       "id": "oxihaul@itsgaij",
@@ -19,6 +29,7 @@
     "menus",
     "nativeMessaging",
     "notifications",
+    "storage",
     "webRequest",
     "webRequestBlocking"
   ],
@@ -34,7 +45,7 @@
     },
     {
       "matches": ["http://*/*", "https://*/*"],
-      "js": ["video.js"],
+      "js": ["formats.js", "video.js"],
       "all_frames": true,
       "run_at": "document_idle"
     }

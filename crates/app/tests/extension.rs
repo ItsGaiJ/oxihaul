@@ -41,11 +41,17 @@ fn every_text_is_translated() {
     };
     let used: BTreeSet<String> = quoted("video.js", "text(\"")
         .into_iter()
+        .chain(quoted("formats.js", "text(\""))
+        .chain(quoted("popup.js", "text(\""))
+        .chain(quoted("popup.html", "data-text=\""))
+        .chain(quoted("background.js", "getMessage(\""))
+        // How it is, next to the name in the window of the button.
+        .chain(["on", "off", "offHere"].map(str::to_owned))
         // The lines of the menu, and what a scan can end with.
         .chain(
             quoted("background.js", "  [\"")
                 .into_iter()
-                .filter(|name| name.starts_with("scan")),
+                .filter(|name| name.starts_with("scan") || name.starts_with("download")),
         )
         .chain(quoted("background.js", "error.text ?? \""))
         .chain(quoted("background.js", "error.text = \""))
@@ -66,9 +72,18 @@ fn the_package_has_every_file() {
         );
     }
     let manifest = json("manifest.json").to_string();
-    for name in ["background.js", "links.js", "video.js"] {
+    for name in [
+        "background.js",
+        "formats.js",
+        "icon.svg",
+        "links.js",
+        "popup.html",
+        "video.js",
+    ] {
         assert!(manifest.contains(name), "{name} isn't used");
     }
+    let popup = fs::read_to_string(folder().join("popup.html")).unwrap();
+    assert!(popup.contains("\"formats.js\"") && popup.contains("\"popup.js\""));
     // This one only runs when someone asks for it.
     let background = fs::read_to_string(folder().join("background.js")).unwrap();
     assert!(background.contains("\"scan.js\"") && !manifest.contains("scan.js"));

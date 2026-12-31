@@ -188,7 +188,12 @@ impl Firefox {
              const line = menu.querySelector('[id$=\"-menuitem-_{line}\"]');
              if (!line || line.hidden) return [...menu.children].filter(
                one => !one.hidden).map(one => one.id).join(' ');
-             menu.activateItem(line);
+             const popup = line.parentNode;
+             if (popup != menu && popup.state != 'open') {{
+               if (popup.state == 'closed') popup.parentNode.openMenu(true);
+               return false;
+             }}
+             popup.activateItem(line);
              return true;"
         );
         wait("the menu", || match self.run(&script) {
@@ -196,6 +201,70 @@ impl Firefox {
             other => panic!("{line} isn't in the menu: {other}"),
         });
         self.ask("Marionette:SetContext", json!({"value": "content"}));
+    }
+
+    /// Opens the window of the toolbar button.
+    fn open_popup(&mut self) {
+        self.ask("Marionette:SetContext", json!({"value": "chrome"}));
+        let button = "return document.getElementById('oxihaul_itsgaij-BAP')?.click() ?? true";
+        self.run(button);
+        self.ask("Marionette:SetContext", json!({"value": "content"}));
+        wait("the window of the button", || {
+            let ready = "document.getElementById('state').textContent != ''";
+            (self.in_popup(ready) == json!(true)).then_some(())
+        });
+    }
+
+    /// Runs a line in that window, which isn't a page that Marionette knows. Gives
+    /// nothing while it isn't open.
+    fn in_popup(&mut self, line: &str) -> Value {
+        self.ask("Marionette:SetContext", json!({"value": "chrome"}));
+        let script = format!(
+            "const popup = document.querySelector('.webextension-popup-browser');
+             if (!popup?.messageManager) return null;
+             return new Promise((resolve) => {{
+               const name = 'test:' + Math.random();
+               const done = (value) => {{
+                 clearTimeout(late);
+                 resolve(value);
+               }};
+               const late = setTimeout(done, 1000, null);
+               popup.messageManager.addMessageListener(name, (one) => done(one.data));
+               const code = `
+                 const {{ document }} = content;
+                 let value = null;
+                 try {{ value = {line} }} catch {{}}
+                 sendAsyncMessage('${{name}}', value ?? null);`;
+               popup.messageManager.loadFrameScript(
+                 'data:,' + encodeURIComponent(code), false);
+             }});",
+        );
+        let value = self.run(&script);
+        self.ask("Marionette:SetContext", json!({"value": "content"}));
+        value
+    }
+
+    /// Saves what that window looks like, if someone wants to see it.
+    fn popup_picture(&mut self, name: &str) {
+        let Some(folder) = env::var_os("OXIHAUL_TEST_PICTURES") else {
+            return;
+        };
+        self.ask("Marionette:SetContext", json!({"value": "chrome"}));
+        let picture = self.run(
+            "const popup = document.querySelector('.webextension-popup-browser');
+             return popup.browsingContext.currentWindowGlobal
+               .drawSnapshot(null, 2, 'white').then((picture) => {
+                 const canvas = document.createElementNS(
+                   'http://www.w3.org/1999/xhtml', 'canvas');
+                 canvas.width = picture.width;
+                 canvas.height = picture.height;
+                 canvas.getContext('2d').drawImage(picture, 0, 0);
+                 return canvas.toDataURL().split(',')[1];
+               });",
+        );
+        self.ask("Marionette:SetContext", json!({"value": "content"}));
+        let file = Path::new(&folder).join(format!("{name}.base64"));
+        fs::write(file, picture.as_str().unwrap()).unwrap();
     }
 
     /// Saves what the page looks like, if someone wants to see it.
@@ -289,8 +358,14 @@ impl Setup {
 
     /// Whether a file has arrived in one of the two folders, with all its bytes.
     fn has(&self, folder: &str, name: &str, file: &Behaviour) -> bool {
-        let path = self.dir.path().join(folder).join(name);
-        fs::read(path).is_ok_and(|data| data == file.read(0, file.size as usize))
+        let folder = self.dir.path().join(folder);
+        // On Windows, nobody can put a finished file in its place while it is open
+        // here. So it is only opened once the list says that it is complete.
+        let listed = fs::read_dir(&folder).into_iter().flatten().flatten();
+        let mut listed = listed.filter(|one| one.file_name() == name);
+        listed.any(|one| one.metadata().is_ok_and(|data| data.len() == file.size))
+            && fs::read(folder.join(name))
+                .is_ok_and(|data| data == file.read(0, file.size as usize))
     }
 
     /// Waits for a file in one folder, and checks that the other has none.
@@ -662,6 +737,199 @@ async fn the_button_on_a_video_downloads_it() {
     assert_eq!(test.downloads().await.len(), 1);
     let files = fs::read_dir(made.parent().unwrap()).unwrap();
     assert_eq!(files.count(), 1, "something else is left");
+    firefox.quit();
+}
+
+/// Uses the window of the toolbar button, and downloads by the menu of a link.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Firefox"]
+async fn the_popup_decides_what_is_caught() {
+    let test = Setup::new().await;
+    let elsewhere = TestServer::start().await;
+    let server = &test.server;
+    oxihaul_stand_in::install(&test.data_dir(), &[Helper::YtDlp, Helper::Ffmpeg]);
+    let mut links = String::new();
+    let mut offer = |on: &TestServer, name: &str, seed| {
+        let file = attachment(&format!("{name}.zip"), seed);
+        let link = on.add(&format!("/{name}"), file.clone());
+        // Another name for this computer is another site.
+        let link = link.replace(
+            "127.0.0.1",
+            if seed < 10 { "127.0.0.1" } else { "localhost" },
+        );
+        links += &format!("<p><a id={name} href='{link}'>{name}</a></p>");
+        file
+    };
+    let first = offer(server, "first", 1);
+    let off = offer(server, "off", 2);
+    let chosen = offer(server, "chosen", 3);
+    let left = offer(&elsewhere, "left", 11);
+    let picked = offer(&elsewhere, "picked", 12);
+    let again = offer(&elsewhere, "again", 13);
+    let picture = Behaviour {
+        needs_cookie: Some("session=5ecret".into()),
+        ..attachment("picture.png", 4)
+    };
+    server.add("/picture.png", picture.clone());
+    let page = Behaviour {
+        set_cookie: Some("session=5ecret; Path=/; HttpOnly".into()),
+        ..Behaviour::page(format!(
+            "<title>Page</title>{links}
+             <img id=picture src=/picture.png width=100 height=50 alt=picture>"
+        ))
+    };
+    let page = server.add("/page", page);
+    let formats = json!({"title": "Clip", "duration": 10, "formats": [
+        {"format_id": "v", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 1080,
+         "filesize": 300_000, "protocol": "https", "url": server.add("/v", Behaviour::new(300_000))},
+        {"format_id": "a", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 128,
+         "filesize": 100_000, "protocol": "https", "url": server.add("/a", Behaviour::new(100_000))},
+    ]});
+    let clip = server.add("/clip", Behaviour::page(formats.to_string()));
+
+    let mut firefox = Firefox::start(&test);
+    let extension = json!({"path": test.extension(), "temporary": true});
+    firefox.ask("Addon:Install", extension);
+    let click = |firefox: &mut Firefox, id: &str| {
+        firefox.in_popup(&format!("document.getElementById('{id}').click()"));
+    };
+    let close = |firefox: &mut Firefox| {
+        firefox.in_popup("content.close()");
+        wait("the window to close", || {
+            (firefox.in_popup("1") == Value::Null).then_some(())
+        });
+    };
+    let says = |firefox: &mut Firefox, id: &str, text: &str| {
+        let line = format!("document.getElementById('{id}').textContent");
+        wait(text, || (firefox.in_popup(&line) == text).then_some(()));
+    };
+
+    let site_is = |firefox: &mut Firefox, on: &str| {
+        let line = "document.getElementById('site').ariaChecked";
+        wait("the site", || (firefox.in_popup(line) == on).then_some(()));
+    };
+
+    // Not a page on the web, so there is nothing to do with it.
+    firefox.open_popup();
+    let shown = "[...document.querySelectorAll('button')].filter(
+        (one) => one.checkVisibility()).map((one) => one.id).join(' ')";
+    assert_eq!(firefox.in_popup(shown), "catch open");
+    close(&mut firefox);
+
+    // Looking doesn't start Oxihaul, but a click on the site does.
+    firefox.go(&page);
+    firefox.open_popup();
+    says(
+        &mut firefox,
+        "where",
+        "Oxihaul isn't running. Click to start it.",
+    );
+    firefox.popup_picture("popup-asleep");
+    assert!(!test.app_runs());
+    click(&mut firefox, "site");
+    says(&mut firefox, "where", "127.0.0.1");
+    says(&mut firefox, "state", "On");
+    assert_eq!(firefox.in_popup(shown), "catch site video scan open");
+    firefox.popup_picture("popup-on");
+    close(&mut firefox);
+    firefox.click("first");
+    test.arrives("oxihaul", "first.zip", &first);
+
+    // Nothing is caught, except what someone chooses in the menu.
+    firefox.open_popup();
+    site_is(&mut firefox, "true");
+    click(&mut firefox, "catch");
+    says(&mut firefox, "state", "Off");
+    firefox.popup_picture("popup-off");
+    close(&mut firefox);
+    firefox.ask("Marionette:SetContext", json!({"value": "chrome"}));
+    let title = "return document.getElementById('oxihaul_itsgaij-BAP').getAttribute('tooltiptext')";
+    let title = firefox.run(title);
+    assert_eq!(title, "Oxihaul: Off");
+    firefox.ask("Marionette:SetContext", json!({"value": "content"}));
+    firefox.click("off");
+    test.arrives("firefox", "off.zip", &off);
+    assert_eq!(server.stats("/off").requests.len(), 1);
+    firefox.choose("chosen", "downloadLink");
+    test.arrives("oxihaul", "chosen.zip", &chosen);
+    let requests = server.stats("/chosen").requests;
+    for request in &requests {
+        assert_eq!(request.headers["referer"], page);
+        assert_eq!(request.headers["cookie"], "session=5ecret");
+    }
+
+    // One site stays with Firefox, also for files from another one.
+    firefox.open_popup();
+    says(&mut firefox, "state", "Off");
+    click(&mut firefox, "catch");
+    site_is(&mut firefox, "true");
+    click(&mut firefox, "site");
+    says(&mut firefox, "state", "Off on this site");
+    let start = Instant::now();
+    while test.engine.site_rules().await.unwrap().is_empty() {
+        assert!(start.elapsed() < PATIENCE, "no rule");
+        sleep(Duration::from_millis(20));
+    }
+    close(&mut firefox);
+    firefox.click("left");
+    test.arrives("firefox", "left.zip", &left);
+    assert_eq!(elsewhere.stats("/left").requests.len(), 1);
+    // The rule doesn't count for what someone chooses.
+    firefox.choose("picked", "downloadLink");
+    test.arrives("oxihaul", "picked.zip", &picked);
+    for request in elsewhere.stats("/picked").requests {
+        assert_eq!(request.headers["referer"], server.url("/"));
+        assert!(!request.headers.contains_key("cookie"), "{request:?}");
+    }
+    firefox.choose("picture", "downloadImage");
+    test.arrives("oxihaul", "picture.png", &picture);
+
+    // Firefox remembers the rule only through Oxihaul.
+    firefox.open_popup();
+    says(&mut firefox, "state", "Off on this site");
+    click(&mut firefox, "site");
+    says(&mut firefox, "state", "On");
+    let start = Instant::now();
+    while !test.engine.site_rules().await.unwrap().is_empty() {
+        assert!(start.elapsed() < PATIENCE, "the rule is still there");
+        sleep(Duration::from_millis(20));
+    }
+    close(&mut firefox);
+    firefox.click("again");
+    test.arrives("oxihaul", "again.zip", &again);
+
+    // The other buttons close the window, and go on without it.
+    let gone = |firefox: &mut Firefox| {
+        wait("the window to close by itself", || {
+            (firefox.in_popup("1") == Value::Null).then_some(())
+        });
+    };
+    firefox.open_popup();
+    click(&mut firefox, "scan");
+    gone(&mut firefox);
+    wait("the files of the page", || {
+        let mut requests = server.stats("/picture.png").requests.into_iter();
+        requests.any(|one| one.method == "HEAD").then_some(())
+    });
+    test.quit_app();
+    firefox.open_popup();
+    click(&mut firefox, "open");
+    gone(&mut firefox);
+    wait("Oxihaul to start", || test.app_runs().then_some(()));
+
+    // The video of a page that has no button on it.
+    firefox.go(&clip);
+    firefox.open_popup();
+    click(&mut firefox, "video");
+    wait("the formats", || {
+        let lines = "document.querySelectorAll('#formats .item').length";
+        (firefox.in_popup(lines).as_u64()? > 0).then_some(())
+    });
+    firefox.popup_picture("popup-formats");
+    firefox.in_popup("document.querySelector('#formats .item').click()");
+    says(&mut firefox, "formats", "Oxihaul is downloading it.");
+    let made = test.dir.path().join("oxihaul").join("Clip.mp4");
+    wait("the video", || made.exists().then_some(()));
     firefox.quit();
 }
 
