@@ -6,20 +6,26 @@ import { Choice } from "types.slint";
 export component Tray inherits SystemTrayIcon {
     // Downloads running now.
     in property <int> active;
+    // Links that were copied since the link grabber was open, if they are counted.
+    in property <int> copied;
+    // The icon with their number on it, drawn by the Rust side.
+    in property <image> numbered;
+    out property <image> plain: @image-url("../assets/tray.png");
     in property <bool> autostart-supported;
     in property <bool> autostart;
     in property <[Choice]> limits;
     callback open-window;
     callback add-link;
+    callback open-grabber;
     callback pause-all;
     callback resume-all;
     callback set-limit(int);
     callback set-autostart(bool);
     callback quit;
 
-    icon: @image-url("../assets/tray.png");
+    icon: root.copied == 0 ? root.plain : root.numbered;
     title: "Oxihaul";
-    tooltip: root.active == 0 ? "Oxihaul" : @tr("Oxihaul: {} downloading", root.active);
+    tooltip: root.copied > 0 ? @tr("Oxihaul: {} links copied", root.copied) : root.active == 0 ? "Oxihaul" : @tr("Oxihaul: {} downloading", root.active);
     clicked => {
         root.open-window();
     }
@@ -37,6 +43,13 @@ export component Tray inherits SystemTrayIcon {
             title: @tr("Add link…");
             activated => {
                 root.add-link();
+            }
+        }
+
+        MenuItem {
+            title: root.copied == 0 ? @tr("Link grabber…") : @tr("Show {} copied links…", root.copied);
+            activated => {
+                root.open-grabber();
             }
         }
 

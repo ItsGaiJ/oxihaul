@@ -8,8 +8,11 @@
 
 mod backend;
 mod browser;
+mod copied;
+mod grab;
 mod instance;
 mod menu;
+mod results;
 mod ui;
 mod update;
 mod view;

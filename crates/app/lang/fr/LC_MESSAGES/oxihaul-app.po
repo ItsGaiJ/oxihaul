@@ -349,8 +349,8 @@ msgstr "Le reste de la file attend, sauf ce que vous démarrez vous-même."
 msgid "Connections for each file"
 msgstr "Connexions par fichier"
 
-msgid "More can be faster, but some sites refuse it. Counts for downloads that start from now on."
-msgstr "Plus de connexions peut aller plus vite, mais certains sites les refusent. Vaut pour les prochains démarrages."
+msgid "If a site refuses some, the download goes on with fewer. Counts for downloads that start from now on."
+msgstr "Si un site en refuse, le téléchargement continue avec moins. Vaut pour les prochains démarrages."
 
 msgid "New"
 msgstr "Ajouter"
@@ -665,3 +665,135 @@ msgstr "Le programme est arrivé abîmé et n'a pas été utilisé."
 
 msgid "The program can't be unpacked: {}"
 msgstr "Le programme ne peut pas être décompressé : {}"
+
+msgid "Link grabber"
+msgstr "Collecteur de liens"
+
+msgid "Link grabber…"
+msgstr "Collecteur de liens…"
+
+msgid "Show {} copied links…"
+msgstr "Voir les {} liens copiés…"
+
+msgid "Oxihaul: {} links copied"
+msgstr "Oxihaul : {} liens copiés"
+
+msgid "Count copied links on the tray icon"
+msgstr "Compter les liens copiés sur l'icône"
+
+msgid "Open the link grabber with {}"
+msgstr "Ouvrir le collecteur de liens avec {}"
+
+msgid "Another program already uses this key."
+msgstr "Un autre programme utilise déjà ce raccourci."
+
+msgid "Find files"
+msgstr "Chercher"
+
+msgid "Filter by name"
+msgstr "Filtrer par nom"
+
+msgid "Type"
+msgstr "Type"
+
+msgid "Size"
+msgstr "Taille"
+
+msgid "Site"
+msgstr "Site"
+
+msgid "All ({})"
+msgstr "Tous ({})"
+
+msgid "All types"
+msgstr "Tous les types"
+
+msgid "All sites"
+msgstr "Tous les sites"
+
+msgid "Any size"
+msgstr "Toutes"
+
+msgid "Over {}"
+msgstr "Plus de {}"
+
+msgid "Select all"
+msgstr "Tout cocher"
+
+msgid "{} selected"
+msgstr "{} cochés"
+
+msgid "{} selected, {}"
+msgstr "{} cochés, {}"
+
+msgid "{} selected, more than {}"
+msgstr "{} cochés, plus de {}"
+
+msgid "Looking for files…"
+msgstr "Recherche des fichiers…"
+
+msgid "There are no links here."
+msgstr "Il n'y a aucun lien ici."
+
+msgid "Every file that a page or a text links to will show here."
+msgstr "Tous les fichiers liés dans une page ou un texte apparaîtront ici."
+
+msgid "Nothing fits the filters."
+msgstr "Rien ne correspond aux filtres."
+
+msgid "Asking servers: {} left"
+msgstr "Question aux serveurs : encore {}"
+
+msgid "Size unknown"
+msgstr "Inconnue"
+
+msgid "Web page"
+msgstr "Page web"
+
+msgid "No access"
+msgstr "Pas d'accès"
+
+msgid "Not found"
+msgstr "Introuvable"
+
+msgid "Not checked"
+msgstr "Non vérifié"
+
+msgid "Error {}"
+msgstr "Erreur {}"
+
+msgid "No answer"
+msgstr "Sans réponse"
+
+msgid "Web files"
+msgstr "Fichiers web"
+
+msgid "The page asks for a sign-in, or doesn't allow this."
+msgstr "La page demande de se connecter, ou ne permet pas cela."
+
+msgid "This page doesn't exist any more."
+msgstr "Cette page n'existe plus."
+
+msgid "The server has too much to do. Try again later."
+msgstr "Le serveur est surchargé. Réessayez plus tard."
+
+msgid "The server answered with error {}."
+msgstr "Le serveur a répondu par l'erreur {}."
+
+msgid "The server doesn't answer."
+msgstr "Le serveur ne répond pas."
+
+msgid "Paste links"
+msgstr "Coller des liens"
+
+msgid "Results"
+msgstr "Résultats"
+
+msgid "1 link"
+msgstr "1 lien"
+
+msgid "{} links"
+msgstr "{} liens"
+
+msgid "Paste links here, one on each line. The address of a page or any other text with links works too."
+msgstr "Collez les liens ici, un par ligne. L'adresse d'une page ou tout autre texte avec des liens marche aussi."

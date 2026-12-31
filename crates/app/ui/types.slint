@@ -49,6 +49,16 @@ export struct Choice {
     chosen: bool,
 }
 
+// One link in the link grabber.
+export struct Link {
+    name: string,
+    site: string,
+    // Its size, or why there is none.
+    status: string,
+    tone: Tone,
+    picked: bool,
+}
+
 // One line of a menu.
 export struct Entry {
     title: string,

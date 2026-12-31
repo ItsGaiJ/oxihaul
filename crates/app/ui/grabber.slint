@@ -1,0 +1,471 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// The link grabber: what a page or a text holds, to choose from.
+
+import { Appearance, Theme, Tone } from "theme.slint";
+import { Choice, Link } from "types.slint";
+import { Button, Check, Editor, Field, Icon, IconButton, Icons, Names, Picker, Scroller, WindowButtons } from "controls.slint";
+
+component LinkRow inherits Rectangle {
+    in property <Link> entry;
+    callback clicked;
+    callback pointed(bool);
+
+    border-radius: Theme.radius-row;
+    background: entry.picked ? Theme.accent.with-alpha(0.18) : touch.has-hover ? Theme.hover : transparent;
+    accessible-role: checkbox;
+    accessible-label: "\{entry.name}, \{entry.site}, \{entry.status}";
+    accessible-checkable: true;
+    accessible-checked: entry.picked;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    HorizontalLayout {
+        padding-left: 5px;
+        padding-right: 10px;
+        spacing: 6px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 14px;
+                height: 14px;
+                border-radius: 4px;
+                border-width: 1px;
+                border-color: entry.picked ? Theme.accent : Theme.muted;
+                background: entry.picked ? Theme.accent : transparent;
+                if entry.picked: Icon {
+                    icon: Icons.check;
+                    color: Theme.on-accent;
+                }
+            }
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            min-width: 60px;
+            text: entry.name;
+            color: Theme.text;
+            overflow: elide;
+            vertical-alignment: center;
+        }
+
+        Text {
+            horizontal-stretch: 0;
+            max-width: 110px;
+            text: entry.site;
+            color: Theme.muted;
+            font-size: Theme.font-small;
+            overflow: elide;
+            vertical-alignment: center;
+        }
+
+        Text {
+            horizontal-stretch: 0;
+            min-width: 52px;
+            text: entry.status;
+            color: Theme.tone-color(entry.tone);
+            font-size: Theme.font-small;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+        changed has-hover => {
+            root.pointed(self.has-hover);
+        }
+    }
+}
+
+export component GrabWindow inherits Window {
+    in-out property <Appearance> appearance <=> Theme.appearance;
+    // Whether the page to paste into shows, or the results.
+    in-out property <bool> pasting: true;
+    // A link to look behind, or a text with links.
+    in-out property <string> text;
+    // How many links the text has.
+    in property <string> found-in-text;
+    // Whether a search has begun, so there is something to go back to.
+    in property <bool> has-results;
+    // What is going on, or what went wrong.
+    in property <string> note;
+    in property <bool> failed;
+    // The whole link under the pointer.
+    in property <string> pointed-link;
+    // Everything, and each group that has something.
+    in property <[Choice]> groups;
+    in-out property <string> name;
+    in property <string> kind;
+    in property <[Choice]> kinds;
+    in property <string> size;
+    in property <[Choice]> sizes;
+    in property <string> site;
+    in property <[Choice]> sites;
+    // Only what the filters let through.
+    in property <[Link]> links;
+    in property <bool> all-picked;
+    in property <string> summary;
+    // Whether anything is picked.
+    in property <bool> ready;
+
+    out property <length> wanted-width: root.preferred-width;
+    out property <length> wanted-height: root.preferred-height;
+
+    callback edited;
+    callback find;
+    callback name-edited;
+    callback choose-group(int);
+    callback choose-kind(int);
+    callback choose-size(int);
+    callback choose-site(int);
+    callback pick(int);
+    callback pick-all(bool);
+    callback point-at(int, bool);
+    callback download;
+    // Lets them wait for their turn.
+    callback queue;
+
+    property <length> step: 23px;
+
+    title: @tr("Link grabber");
+    icon: @image-url("../assets/icon.png");
+    background: Theme.window;
+    no-frame: true;
+    resize-border-width: 5px;
+    preferred-width: 480px;
+    preferred-height: 316px;
+    min-width: 400px;
+    min-height: 220px;
+    default-font-family: Theme.font;
+    default-font-size: Theme.font-body;
+    default-font-weight: Theme.weight-body;
+
+    public function take-focus() {
+        if root.pasting {
+            editor.take-focus();
+        } else {
+            keys.focus();
+        }
+    }
+
+    // Shows this text, with the cursor behind it.
+    public function fill(text: string, length: int) {
+        root.text = text;
+        editor.to-end(length);
+    }
+
+    public function focus-list() {
+        keys.focus();
+    }
+
+    // The text on the clipboard.
+    public function pasted() -> string {
+        clipboard.text = "";
+        clipboard.paste();
+        return clipboard.text;
+    }
+
+    public function to-top() {
+        rows.to-top();
+    }
+
+    clipboard := TextInput {
+        visible: false;
+        width: 0px;
+        height: 0px;
+    }
+
+    forward-focus: keys;
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.modifiers.control && event.text == "v" {
+                root.text = root.pasted();
+                root.find();
+                return accept;
+            }
+            if event.modifiers.control && event.text == "a" && !root.pasting {
+                root.pick-all(!root.all-picked);
+                return accept;
+            }
+            return reject;
+        }
+
+        VerticalLayout {
+            WindowMoveArea {
+                height: Theme.bar-height;
+                TouchArea {
+                    double-clicked => {
+                        root.maximized = !root.maximized;
+                    }
+                }
+
+                HorizontalLayout {
+                    padding-left: 12px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.title;
+                        color: Theme.text;
+                        font-weight: Theme.weight-strong;
+                        vertical-alignment: center;
+                    }
+
+                    WindowButtons {
+                        maximized: root.maximized;
+                        minimize => {
+                            root.minimized = true;
+                        }
+                        maximize => {
+                            root.maximized = !root.maximized;
+                        }
+                        close => {
+                            root.close();
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                vertical-stretch: 1;
+                // Both pages stay, so nothing is lost on the way to the other.
+                VerticalLayout {
+                    visible: root.pasting;
+                    padding: 8px;
+                    padding-top: 2px;
+                    spacing: 6px;
+                    editor := Editor {
+                        vertical-stretch: 1;
+                        text <=> root.text;
+                        placeholder: @tr("Paste links here, one on each line. The address of a page or any other text with links works too.");
+                        edited => {
+                            root.edited();
+                        }
+                        accepted => {
+                            root.find();
+                        }
+                        cancelled => {
+                            keys.focus();
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.found-in-text;
+                            color: Theme.muted;
+                            font-size: Theme.font-small;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        if root.has-results: Button {
+                            text: @tr("Results");
+                            clicked => {
+                                root.pasting = false;
+                                keys.focus();
+                            }
+                        }
+
+                        Button {
+                            text: @tr("Find files");
+                            primary: true;
+                            enabled: root.text != "";
+                            clicked => {
+                                root.find();
+                            }
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    visible: !root.pasting;
+                    padding: 8px;
+                    padding-top: 2px;
+                    spacing: 6px;
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        IconButton {
+                            icon: Icons.left;
+                            label: @tr("Paste links");
+                            clicked => {
+                                root.pasting = true;
+                                editor.take-focus();
+                            }
+                        }
+
+                        Field {
+                            horizontal-stretch: 1;
+                            min-width: 60px;
+                            text <=> root.name;
+                            placeholder: @tr("Filter by name");
+                            edited => {
+                                root.name-edited();
+                            }
+                            cancelled => {
+                                root.name = "";
+                                root.name-edited();
+                                keys.focus();
+                            }
+                        }
+
+                        Picker {
+                            horizontal-stretch: 0;
+                            width: 78px;
+                            list-width: 110px;
+                            label: @tr("Type");
+                            text: root.kind;
+                            choices: root.kinds;
+                            window-height: root.height;
+                            selected(index) => {
+                                root.choose-kind(index);
+                            }
+                        }
+
+                        Picker {
+                            horizontal-stretch: 0;
+                            width: 92px;
+                            list-width: 130px;
+                            label: @tr("Size");
+                            text: root.size;
+                            choices: root.sizes;
+                            window-height: root.height;
+                            selected(index) => {
+                                root.choose-size(index);
+                            }
+                        }
+
+                        Picker {
+                            horizontal-stretch: 0;
+                            width: 104px;
+                            list-width: 220px;
+                            label: @tr("Site");
+                            text: root.site;
+                            choices: root.sites;
+                            window-height: root.height;
+                            selected(index) => {
+                                root.choose-site(index);
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        vertical-stretch: 1;
+                        spacing: 6px;
+                        Names {
+                            horizontal-stretch: 0;
+                            width: 118px;
+                            names: root.groups;
+                            selected(index) => {
+                                root.choose-group(index);
+                            }
+                        }
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            border-radius: Theme.radius;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            background: Theme.card;
+                            clip: true;
+                            accessible-role: list;
+
+                            rows := Scroller {
+                                x: 2px;
+                                y: 2px;
+                                width: parent.width - 4px;
+                                height: parent.height - 4px;
+                                content-height: root.links.length * root.step - 1px;
+                                property <int> first: Math.floor(self.offset / root.step);
+                                // Only what can be seen, since there can be thousands.
+                                for slot in Math.min(root.links.length, Math.ceil(rows.height / root.step) + 1): LinkRow {
+                                    property <int> at: rows.first + slot;
+                                    visible: self.at < root.links.length;
+                                    y: self.at * root.step;
+                                    width: rows.width;
+                                    height: root.step - 1px;
+                                    entry: root.links[self.at];
+                                    clicked => {
+                                        root.pick(self.at);
+                                    }
+                                    pointed(over) => {
+                                        root.point-at(self.at, over);
+                                    }
+                                }
+                            }
+
+                            if root.links.length == 0: Text {
+                                x: 12px;
+                                width: parent.width - 24px;
+                                height: parent.height;
+                                text: root.note;
+                                color: root.failed ? Theme.tone-color(Tone.bad) : Theme.muted;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    Text {
+                        height: 14px;
+                        text: root.links.length == 0 ? "" : root.pointed-link != "" ? root.pointed-link : root.note;
+                        color: root.failed && root.pointed-link == "" ? Theme.tone-color(Tone.bad) : Theme.muted;
+                        font-size: Theme.font-small;
+                        overflow: elide;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Check {
+                            horizontal-stretch: 0;
+                            // Its text has no width of its own.
+                            width: 104px;
+                            text: @tr("Select all");
+                            checked: root.all-picked;
+                            toggled(on) => {
+                                root.pick-all(on);
+                            }
+                        }
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.summary;
+                            color: Theme.muted;
+                            font-size: Theme.font-small;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        Button {
+                            text: @tr("Queue");
+                            enabled: root.ready;
+                            clicked => {
+                                root.queue();
+                            }
+                        }
+
+                        Button {
+                            text: @tr("Download");
+                            primary: true;
+                            enabled: root.ready;
+                            clicked => {
+                                root.download();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !root.maximized: Rectangle {
+        border-width: 1px;
+        border-color: Theme.window-edge;
+    }
+}

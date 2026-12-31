@@ -10,10 +10,21 @@ export component MenuList inherits FocusScope {
     in property <length> entries-height;
     // Whether the first entry leads back to another menu.
     in property <bool> inner;
+    // Whether it opened beside another menu.
+    in property <bool> beside;
     callback selected(int);
+    // The arrow keys ask for the menu behind an entry, or go back from it.
+    callback opened(int);
+    callback left;
+    // The pointer is on this entry.
+    callback pointed(int);
     callback closed;
 
     property <int> marked: -1;
+
+    public function mark(index: int) {
+        root.marked = index;
+    }
 
     changed entries => {
         root.marked = -1;
@@ -37,12 +48,16 @@ export component MenuList inherits FocusScope {
             root.move(root.marked + 1);
         } else if event.text == Key.UpArrow {
             root.move(root.marked < 0 ? root.entries.length - 1 : root.marked - 1);
-        } else if event.text == Key.Return || event.text == " " {
-            root.pick(root.marked);
         } else if event.text == Key.LeftArrow && root.inner {
             root.pick(0);
-        } else if event.text == Key.RightArrow && root.marked >= 0 && root.entries[root.marked].opens {
-            root.pick(root.marked);
+        } else if event.text == Key.LeftArrow && root.beside {
+            root.left();
+        } else if event.text == Key.Return || event.text == " " || event.text == Key.RightArrow {
+            if root.marked >= 0 && root.entries[root.marked].opens {
+                root.opened(root.marked);
+            } else if event.text != Key.RightArrow {
+                root.pick(root.marked);
+            }
         }
         return accept;
     }
@@ -62,9 +77,10 @@ export component MenuList inherits FocusScope {
             opens: entry.opens;
             returns: root.inner && index == 0;
             // Room for the mark of the chosen one, where there can be one.
-            indented: root.inner;
+            indented: root.inner || root.beside;
             pointed => {
                 root.marked = index;
+                root.pointed(index);
             }
             clicked => {
                 root.pick(index);
@@ -85,37 +101,67 @@ export component MenuWindow inherits Window {
     in-out property <Appearance> appearance <=> Theme.appearance;
     in property <[Entry]> entries;
     in property <length> entries-height;
-    in property <bool> inner;
+    in property <bool> beside;
+    // Whether the system shows what is behind the clear parts of a window. Only
+    // then can it have round corners and a shadow, as the lists of the buttons.
+    in property <bool> clear;
     callback selected(int);
+    callback opened(int);
+    callback left;
+    callback pointed(int);
     callback closed;
+
+    property <length> edge: root.clear ? Theme.menu-edge : 0px;
+
+    public function mark(index: int) {
+        list.mark(index);
+    }
 
     title: @tr("Menu");
     icon: @image-url("../assets/icon.png");
-    background: Theme.popup;
+    background: root.clear ? transparent : Theme.popup;
     no-frame: true;
     // Over the taskbar too, as the system's own menus.
     always-on-top: true;
-    width: Theme.menu-width;
-    height: root.entries-height + 8px;
+    width: Theme.menu-width + 2 * root.edge;
+    height: root.entries-height + 8px + 2 * root.edge;
     default-font-family: Theme.font;
     default-font-size: Theme.font-body;
     default-font-weight: Theme.weight-body;
     forward-focus: list;
 
-    list := MenuList {
-        entries: root.entries;
-        entries-height: root.entries-height;
-        inner: root.inner;
-        selected(index) => {
-            root.selected(index);
-        }
-        closed => {
-            root.closed();
-        }
-    }
-
     Rectangle {
+        x: root.edge;
+        y: root.edge;
+        width: Theme.menu-width;
+        height: root.entries-height + 8px;
+        border-radius: root.clear ? Theme.radius + 2px : 0px;
         border-width: 1px;
-        border-color: Theme.window-edge;
+        border-color: root.clear ? Theme.border : Theme.window-edge;
+        background: Theme.popup;
+        drop-shadow-offset-y: root.clear ? 2px : 0px;
+        drop-shadow-blur: root.clear ? 8px : 0px;
+        drop-shadow-color: root.clear ? Theme.popup-shadow : transparent;
+
+        list := MenuList {
+            entries: root.entries;
+            entries-height: root.entries-height;
+            beside: root.beside;
+            selected(index) => {
+                root.selected(index);
+            }
+            opened(index) => {
+                root.opened(index);
+            }
+            left => {
+                root.left();
+            }
+            pointed(index) => {
+                root.pointed(index);
+            }
+            closed => {
+                root.closed();
+            }
+        }
     }
 }

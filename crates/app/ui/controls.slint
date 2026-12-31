@@ -451,12 +451,52 @@ export component Field inherits Rectangle {
     }
 }
 
+// Thin, and only there while the content is taller than what shows of it.
+component ScrollBar {
+    in property <length> content-height;
+    in property <length> offset;
+    callback moved-to(length);
+
+    property <length> overflow: root.content-height - root.height;
+    property <length> thumb-height: Math.max(20px, root.height * root.height / Math.max(1px, root.content-height));
+
+    width: 8px;
+    visible: root.overflow > 0;
+
+    Rectangle {
+        x: 3px;
+        y: root.offset / Math.max(1px, root.overflow) * (root.height - root.thumb-height);
+        width: 4px;
+        height: root.thumb-height;
+        border-radius: 2px;
+        background: Theme.muted.with-alpha(drag.has-hover || drag.pressed ? 1 : 0.5);
+    }
+
+    drag := TouchArea {
+        property <length> start;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                self.start = root.offset;
+            }
+        }
+        moved => {
+            if self.pressed {
+                root.moved-to(Math.clamp(self.start + (self.mouse-y - self.pressed-y) * root.overflow / Math.max(1px, root.height - root.thumb-height), 0px, root.overflow));
+            }
+        }
+    }
+}
+
 // A Flickable with a thin scroll bar while its content is taller than it.
 export component Scroller {
     in property <length> content-height;
-    property <length> overflow: root.content-height - root.height;
-    property <length> thumb-height: Math.max(20px, root.height * root.height / Math.max(1px, root.content-height));
+    // How far it is scrolled.
+    out property <length> offset: -flick.content-y;
     min-height: 0px;
+
+    public function to-top() {
+        flick.content-y = 0px;
+    }
 
     // Scrolls just far enough to show a part of the content.
     public function reveal(y: length, height: length) {
@@ -473,31 +513,104 @@ export component Scroller {
         @children
     }
 
-    if root.overflow > 0: Rectangle {
+    ScrollBar {
         x: root.width - self.width;
-        width: 8px;
-
-        Rectangle {
-            x: 3px;
-            y: -flick.content-y / root.overflow * (root.height - root.thumb-height);
-            width: 4px;
-            height: root.thumb-height;
-            border-radius: 2px;
-            background: Theme.muted.with-alpha(drag.has-hover || drag.pressed ? 1 : 0.5);
+        height: root.height;
+        content-height: root.content-height;
+        offset: root.offset;
+        moved-to(offset) => {
+            flick.content-y = -offset;
         }
+    }
+}
 
-        drag := TouchArea {
-            property <length> start;
-            pointer-event(event) => {
-                if event.kind == PointerEventKind.down {
-                    self.start = flick.content-y;
-                }
+// A text input for many lines.
+export component Editor inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder;
+    callback edited;
+    // With the Ctrl key and Enter, since Enter alone begins a new line.
+    callback accepted;
+    callback cancelled;
+
+    property <length> margin: 8px;
+    property <length> bar: 8px;
+
+    forward-focus: input;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.border-control;
+    background: Theme.card;
+    clip: true;
+
+    public function take-focus() {
+        input.focus();
+    }
+
+    // Puts the cursor behind the text, whose length is in bytes.
+    public function to-end(length: int) {
+        input.set-selection-offsets(length, length);
+    }
+
+    if root.text == "": Text {
+        x: root.margin;
+        y: root.margin;
+        width: parent.width - 2 * root.margin;
+        text: root.placeholder;
+        color: Theme.muted;
+        wrap: word-wrap;
+    }
+
+    flick := Flickable {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px - root.bar;
+        height: parent.height - 2px;
+        content-height: Math.max(self.height, input.preferred-height + 2 * root.margin);
+        // Dragging selects text.
+        mouse-drag-pan-enabled: false;
+
+        input := TextInput {
+            x: root.margin;
+            y: root.margin;
+            width: flick.width - 2 * root.margin;
+            height: Math.max(flick.height - 2 * root.margin, self.preferred-height);
+            color: Theme.text;
+            selection-background-color: Theme.accent;
+            selection-foreground-color: Theme.on-accent;
+            single-line: false;
+            // Links have no spaces to break at.
+            wrap: char-wrap;
+            accessible-label: root.placeholder;
+            edited => {
+                root.edited();
             }
-            moved => {
-                if self.pressed {
-                    flick.content-y = Math.clamp(self.start - (self.mouse-y - self.pressed-y) * root.overflow / Math.max(1px, root.height - root.thumb-height), -root.overflow, 0px);
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    root.cancelled();
+                    return accept;
                 }
+                if event.text == Key.Return && event.modifiers.control {
+                    root.accepted();
+                    return accept;
+                }
+                return reject;
             }
+            cursor-position-changed(place) => {
+                // Keeps the cursor in sight.
+                flick.content-y = Math.min(0px, Math.clamp(flick.content-y, flick.height - place.y - 2 * root.margin - 16px, -place.y));
+            }
+        }
+    }
+
+    ScrollBar {
+        x: parent.width - self.width - 1px;
+        y: 1px;
+        height: flick.height;
+        content-height: flick.content-height;
+        offset: -flick.content-y;
+        moved-to(offset) => {
+            flick.content-y = -offset;
         }
     }
 }
@@ -573,6 +686,8 @@ export component Picker inherits Rectangle {
     // Slint draws the list inside the window. So it opens on the side with more
     // room, and scrolls if that isn't enough.
     in property <length> window-height;
+    // For lists with longer texts. It ends at the right side of the button.
+    in property <length> list-width: root.width;
     callback selected(int);
 
     property <int> marked;
@@ -643,9 +758,9 @@ export component Picker inherits Rectangle {
     }
 
     popup := PopupWindow {
-        x: 0;
+        x: root.width - self.width;
         y: root.upwards ? -4px - self.height : root.height + 4px;
-        width: root.width;
+        width: root.list-width;
         height: root.list-height + 8px;
         // Its scroll bar can be dragged.
         close-policy: close-on-click-outside;

@@ -12,6 +12,7 @@ use oxihaul_engine::{
     tidy_types,
 };
 use oxihaul_media::{Fetch, Found, Helper};
+use oxihaul_platform::Watch;
 use oxihaul_protocol::{Answer, Request};
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use slint::{
@@ -21,10 +22,13 @@ use slint::{
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::backend::{Command, Lists, When, percent};
+use crate::copied::Copied;
 use crate::menu::{self, Deed, Item, Page, Spot};
 use crate::update::{self, Version};
 use crate::view;
 use crate::words::{self, fill, sentence, tr};
+
+mod grab;
 
 #[allow(unreachable_pub)]
 mod made {
@@ -66,6 +70,17 @@ const MENU_WIDTH: f32 = 184.0;
 const MENU_STEP: f32 = 23.0;
 const MENU_LINE: f32 = 8.0;
 const MENU_EDGE: f32 = 8.0;
+/// Between the menu and its button, as for the lists of other buttons.
+const MENU_GAP: f32 = 4.0;
+/// How far a menu covers the one beside it.
+const MENU_OVERLAP: f32 = 4.0;
+/// Clear space around a menu's window, for the shadow.
+const MENU_SHADOW: f32 = 10.0;
+/// How long the pointer must rest on a line before the menu behind it opens. It also
+/// gives the pointer time to cross other lines on its way there.
+const MENU_REST: Duration = Duration::from_millis(200);
+/// The focus goes from one menu to the other through a moment without any.
+const FOCUS_MOVES: Duration = Duration::from_millis(50);
 /// A press on the menu's button closes the menu, because it takes the focus
 /// away. The click that follows this soon must not open it again.
 const SAME_CLICK: Duration = Duration::from_millis(400);
@@ -85,10 +100,20 @@ pub struct Ui {
     menu: RefCell<Option<Menu>>,
     /// When the menu of the button closed by itself.
     menu_left: Cell<Option<Instant>>,
+    /// Waits for the pointer to rest on a line of the menu.
+    menu_rest: Timer,
     /// The question that is open now. It doesn't need the window.
     asking: RefCell<Option<Asking>>,
     /// The next ones, so a page can't cover the screen with windows.
     questions: RefCell<VecDeque<Question>>,
+    /// The link grabber doesn't need the window either.
+    grabbing: RefCell<Option<grab::Grabbing>>,
+    /// Links that were copied, if the user wants them counted.
+    copied: RefCell<Copied>,
+    /// The last text that came from here, which doesn't count.
+    own_copy: RefCell<String>,
+    clipboard_watch: RefCell<Option<Watch>>,
+    hotkey_watch: RefCell<Option<Watch>>,
     settings: RefCell<Settings>,
     lists: RefCell<Lists>,
     /// Which downloads the window shows.
@@ -165,6 +190,18 @@ struct Menu {
     /// The download it was opened for. Another one may be chosen since.
     id: i32,
     spot: Spot,
+    /// Where its window is, without the shadow.
+    place: (i32, i32),
+    /// Tells it from the menu that was open before.
+    opened: Instant,
+    beside: Option<Beside>,
+}
+
+/// The menu next to it, which belongs to one of its lines.
+struct Beside {
+    own: MenuWindow,
+    items: Vec<Item>,
+    line: usize,
 }
 
 struct Asking {
@@ -206,8 +243,14 @@ pub fn start(
         settings_window: RefCell::default(),
         menu: RefCell::default(),
         menu_left: Cell::default(),
+        menu_rest: Timer::default(),
         asking: RefCell::default(),
         questions: RefCell::default(),
+        grabbing: RefCell::default(),
+        copied: RefCell::default(),
+        own_copy: RefCell::default(),
+        clipboard_watch: RefCell::default(),
+        hotkey_watch: RefCell::default(),
         settings: RefCell::new(settings),
         lists: RefCell::new(lists),
         filter: Cell::default(),
@@ -219,6 +262,9 @@ pub fn start(
     ui.connect_tray();
     ui.show_limits();
     ui.show_autostart();
+    if let Err(error) = ui.watch() {
+        tracing::warn!("a setting has no effect: {error}");
+    }
     UI.set(Some(ui));
     Ok(())
 }
@@ -279,7 +325,9 @@ impl Ui {
             | Request::AddDownload(_)
             | Request::ListFormats(_)
             | Request::StartMedia { .. }
-            | Request::GetHelpers { .. } => {
+            | Request::GetHelpers { .. }
+            | Request::ScanPage(_)
+            | Request::ScanLink(_) => {
                 return Answer::Failed {
                     message: "This isn't for the window.".into(),
                 };
@@ -353,7 +401,7 @@ impl Ui {
         let ui = Rc::downgrade(self);
         main.on_open_menu(move |right, top, height| {
             if let Some(ui) = ui.upgrade() {
-                ui.open_menu(Page::Main, right, top, top + height);
+                ui.open_menu(Page::Main, right, top - MENU_GAP, top + height + MENU_GAP);
             }
         });
         let ui = Rc::downgrade(self);
@@ -380,6 +428,7 @@ impl Ui {
             ui.open_from_menu();
             ui.add_link();
         }));
+        tray.on_open_grabber(self.action(|ui| ui.open_copied()));
         tray.on_pause_all(self.action(|ui| ui.send(Command::PauseAll)));
         tray.on_resume_all(self.action(|ui| ui.send(Command::ResumeAll)));
         tray.on_set_limit(self.action_with(|ui, index| ui.set_limit(index)));
@@ -445,6 +494,7 @@ impl Ui {
             self.close();
             // Unanswered questions change nothing: those downloads stay.
             self.questions.take();
+            self.close_grabber();
             if let Some(asking) = self.asking.take() {
                 discard(asking.main);
             }
@@ -551,6 +601,10 @@ impl Ui {
             return;
         };
         let link = Some(copied.trim()).filter(|text| view::is_link(text));
+        // Several links, or a text that holds some.
+        if self.grab_links_in(copied.trim()) {
+            return;
+        }
         let start = self.settings.borrow().start_without_asking;
         match link {
             // The same link again is more likely an old one, still copied.
@@ -812,23 +866,33 @@ impl Ui {
             folder_chosen: Cell::new(false),
         };
         asking.show_place(&self.lists.borrow());
-        self.show_in_middle(&asking);
+        let main = asking.main.clone_strong();
         self.asking.replace(Some(asking));
+        let id = question.id;
+        self.show_in_middle(
+            &main,
+            (main.get_wanted_width(), main.get_wanted_height()),
+            move |ui| ui.asking.borrow().as_ref().is_some_and(|now| now.id == id),
+            AddWindow::invoke_take_focus,
+        );
         Ok(())
     }
 
-    /// Shows a question in the middle of the screen. It has no owner, because
-    /// it must stay when the main window closes.
-    fn show_in_middle(self: &Rc<Self>, asking: &Asking) {
-        let (ui, id) = (Rc::downgrade(self), asking.id);
-        let window = asking.main.clone_strong();
+    /// Shows a window in the middle of the screen, if `wanted` still says so. It
+    /// has no owner, because it must stay when the main window closes.
+    fn show_in_middle<W: ComponentHandle + 'static>(
+        self: &Rc<Self>,
+        window: &W,
+        (width, height): (f32, f32),
+        wanted: impl Fn(&Self) -> bool + 'static,
+        take_focus: fn(&W),
+    ) {
+        let ui = Rc::downgrade(self);
+        let window = window.clone_strong();
         let showing = slint::spawn_local(async move {
             // The first window of all takes the system a moment to make.
             let made = window.window().winit_window().await;
-            let still_asking = ui
-                .upgrade()
-                .is_some_and(|ui| ui.asking.borrow().as_ref().is_some_and(|now| now.id == id));
-            if !still_asking {
+            if !ui.upgrade().is_some_and(|ui| wanted(&ui)) {
                 return;
             }
             let screen = made
@@ -838,19 +902,19 @@ impl Ui {
                 let (start, size) = (screen.position(), screen.size());
                 #[allow(clippy::cast_possible_truncation)]
                 let pixels = |length: f32| (f64::from(length) * screen.scale_factor()) as i32;
-                let x = size.width.cast_signed() - pixels(window.get_wanted_width());
-                let y = size.height.cast_signed() - pixels(window.get_wanted_height());
+                let x = size.width.cast_signed() - pixels(width);
+                let y = size.height.cast_signed() - pixels(height);
                 let place = PhysicalPosition::new(start.x + x / 2, start.y + y / 2);
                 window.window().set_position(place);
             }
             if let Err(error) = window.show() {
                 tracing::error!("a window can't be shown: {error}");
             }
-            window.invoke_take_focus();
+            take_focus(&window);
             focus(&window);
         });
         if let Err(error) = showing {
-            tracing::error!("a question can't be shown: {error}");
+            tracing::error!("a window can't be shown: {error}");
         }
     }
 
@@ -912,6 +976,24 @@ impl Ui {
                 ui.change_settings(|settings| settings.start_without_asking = on);
             }));
             main.on_set_autostart(self.action_with(|ui, on| ui.set_autostart(on)));
+            main.set_can_watch(oxihaul_platform::can_watch());
+            main.set_hotkey_name(oxihaul_platform::HOTKEY.into());
+            main.on_set_count_links(self.action_with(|ui, on| {
+                ui.set_watch(
+                    |settings| settings.count_links = on,
+                    |settings| {
+                        settings.count_links = false;
+                    },
+                );
+            }));
+            main.on_set_hotkey(self.action_with(|ui, on| {
+                ui.set_watch(
+                    |settings| settings.hotkey = on,
+                    |settings| {
+                        settings.hotkey = false;
+                    },
+                );
+            }));
             main.on_set_appearance(self.action_with(|ui, chosen| {
                 ui.change_settings(|settings| {
                     settings.appearance = match chosen {
@@ -948,6 +1030,21 @@ impl Ui {
             focus(&open.main);
         }
         Ok(())
+    }
+
+    /// Changes one of the settings that depend on the system, and takes it back if
+    /// that doesn't work.
+    fn set_watch(&self, change: impl FnOnce(&mut Settings), undo: impl FnOnce(&mut Settings)) {
+        self.show_problem("");
+        self.change_settings(change);
+        if let Err(error) = self.watch() {
+            self.change_settings(undo);
+            let error = error.to_string();
+            let mut letters = error.chars();
+            let first = letters.next().map(|first| first.to_uppercase().to_string());
+            let first = first.unwrap_or_default();
+            self.show_problem(&format!("{first}{}.", letters.as_str()));
+        }
     }
 
     fn connect_settings(self: &Rc<Self>, main: &SettingsWindow) {
@@ -1056,6 +1153,7 @@ impl Ui {
         self.show_limits();
         self.show_filters();
         self.show_place();
+        self.show_grabber_texts();
         if let Some(asking) = &*self.asking.borrow() {
             asking.show_place(&self.lists.borrow());
         }
@@ -1268,9 +1366,13 @@ impl Ui {
     /// Opens one of the main window's menus. The place is in that window, with
     /// both edges of the button for a menu that hangs from one.
     fn open_menu(self: &Rc<Self>, page: Page, x: f32, above: f32, below: f32) {
+        let is_open = |menu: &Menu| menu.own.is_some() && menu.page == page;
+        let was_open = self.menu.borrow().as_ref().is_some_and(is_open);
         self.close_menu();
+        // The button also closes its menu.
         let left = self.menu_left.take();
-        if page == Page::Main && left.is_some_and(|left| left.elapsed() < SAME_CLICK) {
+        let just_left = left.is_some_and(|left| left.elapsed() < SAME_CLICK);
+        if page == Page::Main && (was_open || just_left) {
             return;
         }
         let window = self.window.borrow();
@@ -1316,10 +1418,13 @@ impl Ui {
             items: Vec::new(),
             id: chosen.get(),
             spot,
+            place: (0, 0),
+            opened: Instant::now(),
+            beside: None,
         }));
         self.show_page(page);
         if let Some(shown) = shown {
-            self.show_owned(&shown);
+            self.show_owned(&shown, true);
         } else {
             let x = if right { x - MENU_WIDTH } else { x };
             main.invoke_show_menu(x, below);
@@ -1329,8 +1434,25 @@ impl Ui {
     fn create_menu(self: &Rc<Self>) -> Result<MenuWindow, PlatformError> {
         let own = MenuWindow::new()?;
         own.set_appearance(self.appearance());
+        own.set_clear(oxihaul_platform::clear_windows());
         own.on_selected(self.action_with(|ui, index| ui.select(index)));
-        own.on_closed(self.action(|ui| ui.close_menu()));
+        own.on_opened(self.action_with(|ui, index| ui.open_beside(index, true)));
+        own.on_pointed(self.action_with(|ui, index| {
+            let weak = Rc::downgrade(ui);
+            ui.menu_rest
+                .start(TimerMode::SingleShot, MENU_REST, move || {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.open_beside(index, false);
+                    }
+                });
+        }));
+        own.on_closed(self.action(|ui| ui.leave_menu()));
+        self.watch_menu(&own);
+        Ok(own)
+    }
+
+    /// Closes the menus when the user goes somewhere else.
+    fn watch_menu(self: &Rc<Self>, own: &MenuWindow) {
         own.window().on_close_requested(self.action(|ui| {
             ui.close_menu();
             CloseRequestResponse::HideWindow
@@ -1340,18 +1462,50 @@ impl Ui {
             if matches!(event, winit::event::WindowEvent::Focused(false))
                 && let Some(ui) = ui.upgrade()
             {
-                let page = ui.menu.borrow().as_ref().map(|menu| menu.page);
-                if page.is_some_and(|page| page.parent().unwrap_or(page) == Page::Main) {
+                let open = ui
+                    .menu
+                    .borrow()
+                    .as_ref()
+                    .map(|menu| (menu.page, menu.opened));
+                let Some((page, opened)) = open else {
+                    return EventResult::Propagate;
+                };
+                if page == Page::Main {
                     ui.menu_left.set(Some(Instant::now()));
                 }
-                ui.close_menu();
+                let ui = Rc::downgrade(&ui);
+                Timer::single_shot(FOCUS_MOVES, move || {
+                    let Some(ui) = ui.upgrade() else {
+                        return;
+                    };
+                    let now = ui.menu.borrow().as_ref().map(|menu| menu.opened);
+                    if now != Some(opened) {
+                        // Closed already, and maybe another one is open.
+                    } else if ui.menu_has_focus() {
+                        ui.menu_left.take();
+                    } else {
+                        ui.close_menu();
+                    }
+                });
             }
             EventResult::Propagate
         });
-        Ok(own)
+    }
+
+    fn menu_has_focus(&self) -> bool {
+        let menu = self.menu.borrow();
+        let Some(menu) = &*menu else {
+            return false;
+        };
+        let beside = menu.beside.as_ref().map(|beside| &beside.own);
+        menu.own.iter().chain(beside).any(|own| {
+            let focus = own.window().with_winit_window(|own| own.has_focus());
+            focus.unwrap_or_default()
+        })
     }
 
     fn close_menu(&self) {
+        self.close_beside();
         if let Some(menu) = self.menu.take() {
             if let Some(own) = menu.own {
                 discard(own);
@@ -1361,62 +1515,226 @@ impl Ui {
         }
     }
 
-    /// Fills the open menu.
-    fn show_page(&self, page: Page) {
-        let mut open = self.menu.borrow_mut();
-        let window = self.window.borrow();
-        let (Some(open), Some(window)) = (&mut *open, &*window) else {
+    /// Closes the menu and goes back to the main window.
+    fn leave_menu(&self) {
+        self.close_menu();
+        if let Some(window) = &*self.window.borrow() {
+            focus(&window.main);
+        }
+    }
+
+    fn close_beside(&self) {
+        self.menu_rest.stop();
+        let mut menu = self.menu.borrow_mut();
+        let beside = menu.as_mut().and_then(|menu| menu.beside.take());
+        drop(menu);
+        if let Some(beside) = beside {
+            discard(beside.own);
+        }
+    }
+
+    /// Opens the menu that a line leads to, next to it, or closes the one that is
+    /// open for another line. With `enter`, the arrow keys go on in there.
+    fn open_beside(self: &Rc<Self>, index: i32, enter: bool) {
+        self.menu_rest.stop();
+        let (line, page) = {
+            let open = self.menu.borrow();
+            let Some(open) = &*open else {
+                return;
+            };
+            let Some((line, item)) = usize::try_from(index)
+                .ok()
+                .and_then(|line| Some((line, open.items.get(line)?)))
+            else {
+                return;
+            };
+            if let Some(beside) = open.beside.as_ref().filter(|beside| beside.line == line) {
+                if enter {
+                    beside.own.invoke_mark(0);
+                    focus(&beside.own);
+                }
+                return;
+            }
+            let page = match item.deed {
+                Deed::Turn(page) if open.own.is_some() => Some(page),
+                _ => None,
+            };
+            (line, page)
+        };
+        self.close_beside();
+        let Some(page) = page else {
             return;
         };
+        let own = match self.create_beside() {
+            Ok(own) => own,
+            Err(error) => {
+                tracing::error!("the menu can't be opened: {error}");
+                return;
+            }
+        };
+        let mut open = self.menu.borrow_mut();
+        let Some(open) = &mut *open else {
+            return;
+        };
+        let items = self.menu_items(page, open.id, false);
+        let (entries, height) = menu_entries(&items);
+        let (parents, _) = menu_entries(&open.items);
+        let top = parents.get(line).map_or(0.0, |entry| entry.top);
+        own.set_entries(model(entries));
+        own.set_entries_height(height);
+        let (scale, screen) = self.screen();
+        #[allow(clippy::cast_possible_truncation)]
+        let pixels = |length: f32| (length * scale).round() as i32;
+        let (x, y) = open.place;
+        let from = (
+            x + pixels(MENU_OVERLAP),
+            x + pixels(MENU_WIDTH - MENU_OVERLAP),
+            y + pixels(top),
+        );
+        let size = (pixels(MENU_WIDTH), pixels(height + MENU_EDGE));
+        self.put_menu(&own, menu::place_beside(from, size, screen));
+        if enter {
+            own.invoke_mark(0);
+        }
+        if let Some(first) = &open.own {
+            first.invoke_mark(index);
+        }
+        open.beside = Some(Beside {
+            own: own.clone_strong(),
+            items,
+            line,
+        });
+        // It belongs to the first menu, which would cover it with the focus.
+        let first = open.own.as_ref();
+        show_above(first.map(ComponentHandle::as_weak), &own, enter);
+        if !enter && let Some(first) = first {
+            // The arrow keys stay where they were.
+            focus(first);
+        }
+    }
+
+    fn create_beside(self: &Rc<Self>) -> Result<MenuWindow, PlatformError> {
+        let own = MenuWindow::new()?;
+        own.set_appearance(self.appearance());
+        own.set_clear(oxihaul_platform::clear_windows());
+        own.set_beside(true);
+        own.on_selected(self.action_with(|ui, index: i32| {
+            let picked = ui.menu.borrow().as_ref().and_then(|menu| {
+                let items = &menu.beside.as_ref()?.items;
+                Some((items.get(usize::try_from(index).ok()?)?.deed, menu.id))
+            });
+            if let Some((deed, id)) = picked {
+                ui.act(deed, id);
+            }
+        }));
+        own.on_pointed(self.action_with(|ui, _| {
+            // The pointer has arrived, also if it touched other lines on its way.
+            ui.menu_rest.stop();
+            if let Some(menu) = &*ui.menu.borrow()
+                && let (Some(own), Some(beside)) = (&menu.own, &menu.beside)
+            {
+                own.invoke_mark(i32::try_from(beside.line).unwrap_or(-1));
+            }
+        }));
+        // Escape closes one menu at a time.
+        let back = |ui: &Rc<Self>| {
+            if let Some(Menu { own: Some(own), .. }) = &*ui.menu.borrow() {
+                focus(own);
+            }
+            ui.close_beside();
+        };
+        own.on_left(self.action(back));
+        own.on_closed(self.action(back));
+        self.watch_menu(&own);
+        Ok(own)
+    }
+
+    /// Moves a menu's window. Its shadow lies around that place.
+    fn put_menu(&self, own: &MenuWindow, (x, y): (i32, i32)) {
+        #[allow(clippy::cast_possible_truncation)]
+        let edge = if own.get_clear() {
+            (MENU_SHADOW * self.screen().0).round() as i32
+        } else {
+            0
+        };
+        let place = PhysicalPosition::new(x - edge, y - edge);
+        own.window().set_position(place);
+    }
+
+    /// The scale of the main window, and the edges of the screen it is on.
+    fn screen(&self) -> (f32, (i32, i32, i32, i32)) {
+        let everywhere = (i32::MIN / 2, i32::MIN / 2, i32::MAX / 2, i32::MAX / 2);
+        let window = self.window.borrow();
+        let Some(main) = window.as_ref().map(|window| window.main.window()) else {
+            return (1.0, everywhere);
+        };
+        let screen = main.with_winit_window(|window| {
+            let screen = window.current_monitor()?;
+            let (start, size) = (screen.position(), screen.size());
+            Some((
+                start.x,
+                start.y,
+                start.x + size.width.cast_signed(),
+                start.y + size.height.cast_signed(),
+            ))
+        });
+        (main.scale_factor(), screen.flatten().unwrap_or(everywhere))
+    }
+
+    /// What a menu holds for the download with this number. `replaces` says whether
+    /// it takes the place of the one it opens from.
+    fn menu_items(&self, page: Page, id: i32, replaces: bool) -> Vec<Item> {
         let texts = |choices: Vec<Choice>| {
             let texts = choices.into_iter();
             texts.map(|one| (one.title.into(), one.chosen))
         };
-        let row = window.rows.iter().find(|row| row.id == open.id);
-        let row = row.unwrap_or_default();
-        open.items = match page {
+        let window = self.window.borrow();
+        let rows = window.iter().flat_map(|window| window.rows.iter());
+        let row = rows
+            .into_iter()
+            .find(|row| row.id == id)
+            .unwrap_or_default();
+        match page {
             Page::Main => menu::main(),
             Page::Download => menu::download(&row),
-            Page::Show => menu::choices(page, texts(self.filter_choices()), Deed::Filter),
+            Page::Show => menu::choices(page, replaces, texts(self.filter_choices()), Deed::Filter),
             Page::Limits => {
                 let limits = limit_choices(self.settings.borrow().speed_limit);
-                menu::choices(page, texts(limits), Deed::Limit)
+                menu::choices(page, replaces, texts(limits), Deed::Limit)
             }
             Page::Categories => {
                 let now = Some(Id::from(row.category)).filter(|id| *id != 0);
                 let categories = category_choices(&self.lists.borrow(), now);
-                menu::choices(page, texts(categories), Deed::Category)
+                menu::choices(page, replaces, texts(categories), Deed::Category)
             }
+        }
+    }
+
+    /// Fills the open menu.
+    fn show_page(&self, page: Page) {
+        let mut open = self.menu.borrow_mut();
+        let Some(open) = &mut *open else {
+            return;
         };
+        open.items = self.menu_items(page, open.id, true);
         open.page = page;
         let (entries, height) = menu_entries(&open.items);
-        let inner = page.parent().is_some();
         let Some(own) = &open.own else {
-            window.main.set_entries(model(entries));
-            window.main.set_entries_height(height);
-            window.main.set_inner_menu(inner);
+            if let Some(window) = &*self.window.borrow() {
+                window.main.set_entries(model(entries));
+                window.main.set_entries_height(height);
+                window.main.set_inner_menu(page.parent().is_some());
+            }
             return;
         };
         own.set_entries(model(entries));
         own.set_entries_height(height);
-        own.set_inner(inner);
-        let main = window.main.window();
-        let scale = main.scale_factor();
+        let (scale, screen) = self.screen();
         #[allow(clippy::cast_possible_truncation)]
         let pixels = |length: f32| (length * scale).round() as i32;
         let size = (pixels(MENU_WIDTH), pixels(height + MENU_EDGE));
-        let screen = main.with_winit_window(|window| {
-            let screen = window.current_monitor()?;
-            let (start, size) = (screen.position(), screen.size());
-            let end = (
-                start.x + size.width.cast_signed(),
-                start.y + size.height.cast_signed(),
-            );
-            Some((start.x, start.y, end.0, end.1))
-        });
-        let everywhere = (i32::MIN, i32::MIN, i32::MAX, i32::MAX);
-        let (x, y) = menu::place(open.spot, size, screen.flatten().unwrap_or(everywhere));
-        own.window().set_position(PhysicalPosition::new(x, y));
+        open.place = menu::place(open.spot, size, screen);
+        self.put_menu(own, open.place);
     }
 
     /// Does what an item of the open menu is for.
@@ -1429,10 +1747,20 @@ impl Ui {
             return;
         };
         if let Deed::Turn(page) = deed {
-            self.show_page(page);
+            let own = matches!(&*self.menu.borrow(), Some(Menu { own: Some(_), .. }));
+            if own {
+                self.open_beside(index, false);
+            } else {
+                self.show_page(page);
+            }
             return;
         }
-        self.close_menu();
+        self.act(deed, id);
+    }
+
+    /// Does what an item of a menu is for, and closes the menus.
+    fn act(self: &Rc<Self>, deed: Deed, id: i32) {
+        self.leave_menu();
         let download = Id::from(id);
         // The questions are about the chosen one.
         let ask = |ask: fn(&MainWindow)| {
@@ -1452,6 +1780,7 @@ impl Ui {
             Deed::Category(index) => {
                 self.send(Command::SetCategory(download, self.category_at(index)));
             }
+            Deed::Grabber => self.open_grabber(grab::Paste::Offer),
             Deed::Settings => self.open_settings(),
             Deed::Quit => self.end(Command::Quit),
             Deed::Pause => self.send(Command::Pause(download)),
@@ -1491,33 +1820,14 @@ impl Ui {
             small.window().set_position(PhysicalPosition::new(x, y));
         }
         drop(window);
-        self.show_owned(small);
+        self.show_owned(small, true);
     }
 
     /// Shows a window that belongs to the main one.
-    fn show_owned(&self, small: &(impl ComponentHandle + 'static)) {
+    fn show_owned(&self, small: &(impl ComponentHandle + 'static), take_focus: bool) {
         let window = self.window.borrow();
         let owner = window.as_ref().map(|window| window.main.as_weak());
-        let small = small.as_weak();
-        // By then the system has made the window, still hidden. One that gets
-        // its owner before it shows never flashes in the taskbar.
-        Timer::single_shot(Duration::ZERO, move || {
-            let Some(small) = small.upgrade() else {
-                return;
-            };
-            if let Some(owner) = owner.and_then(|owner| owner.upgrade()) {
-                // Where this isn't possible, it still opens in front.
-                let _ = small.window().with_winit_window(|small| {
-                    owner
-                        .window()
-                        .with_winit_window(|owner| oxihaul_platform::stay_above(small, owner))
-                });
-            }
-            if let Err(error) = small.show() {
-                tracing::error!("a window can't be shown: {error}");
-            }
-            focus(&small);
-        });
+        show_above(owner, small, take_focus);
     }
 
     /// Where new downloads go.
@@ -1584,8 +1894,11 @@ impl Ui {
         if let Some(asking) = &*self.asking.borrow() {
             asking.main.set_appearance(appearance);
         }
+        self.show_grabber_appearance();
         if let Some(SettingsOpen { main, .. }) = &*self.settings_window.borrow() {
             let settings = self.settings.borrow();
+            main.set_count_links(settings.count_links);
+            main.set_hotkey(settings.hotkey);
             main.set_appearance(appearance);
             main.set_folder(view::short_path(&self.folder(), PATH_LENGTH).into());
             main.set_language(index_of(Some(words::chosen())));
@@ -1633,6 +1946,7 @@ impl Ui {
 
     pub fn copy(&self, text: &str) {
         if let Some(window) = &*self.window.borrow() {
+            self.own_copy.replace(text.into());
             window.main.invoke_copy(text.into());
         }
     }
@@ -1868,6 +2182,36 @@ fn can_be_reached(
 
 fn size_text(size: Option<u64>) -> String {
     size.map_or_else(|| tr("Size not known"), view::bytes)
+}
+
+/// Shows a window that belongs to another one and stays above it.
+fn show_above<O: ComponentHandle + 'static>(
+    owner: Option<slint::Weak<O>>,
+    small: &(impl ComponentHandle + 'static),
+    take_focus: bool,
+) {
+    let small = small.as_weak();
+    // By then the system has made the window, still hidden. One that gets
+    // its owner before it shows never flashes in the taskbar.
+    Timer::single_shot(Duration::ZERO, move || {
+        let Some(small) = small.upgrade() else {
+            return;
+        };
+        if let Some(owner) = owner.and_then(|owner| owner.upgrade()) {
+            // Where this isn't possible, it still opens in front.
+            let _ = small.window().with_winit_window(|small| {
+                owner
+                    .window()
+                    .with_winit_window(|owner| oxihaul_platform::stay_above(small, owner))
+            });
+        }
+        if let Err(error) = small.show() {
+            tracing::error!("a window can't be shown: {error}");
+        }
+        if take_focus {
+            focus(&small);
+        }
+    });
 }
 
 /// Brings a window to the front.

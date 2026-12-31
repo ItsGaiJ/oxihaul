@@ -287,6 +287,11 @@ export component SettingsWindow inherits SmallWindow {
     in property <bool> start-without-asking;
     in property <bool> autostart-supported;
     in property <bool> autostart;
+    // Whether the next two work on this system.
+    in property <bool> can-watch;
+    in property <bool> count-links;
+    in property <bool> hotkey;
+    in property <string> hotkey-name;
 
     in property <int> at-once;
     in property <int> connections;
@@ -334,6 +339,8 @@ export component SettingsWindow inherits SmallWindow {
     callback set-language(int);
     callback set-start-without-asking(bool);
     callback set-autostart(bool);
+    callback set-count-links(bool);
+    callback set-hotkey(bool);
     callback set-appearance(Appearance);
     callback set-at-once(int);
     callback set-connections(int);
@@ -372,7 +379,7 @@ export component SettingsWindow inherits SmallWindow {
 
     // As high as the largest page, so the window keeps its size.
     Rectangle {
-        height: 172px;
+        height: root.can-watch ? 206px : 172px;
 
         if root.tab == 0: VerticalLayout {
             alignment: start;
@@ -429,6 +436,20 @@ export component SettingsWindow inherits SmallWindow {
                         root.set-autostart(on);
                     }
                 }
+                if root.can-watch: Check {
+                    text: @tr("Count copied links on the tray icon");
+                    checked: root.count-links;
+                    toggled(on) => {
+                        root.set-count-links(on);
+                    }
+                }
+                if root.can-watch: Check {
+                    text: @tr("Open the link grabber with {}", root.hotkey-name);
+                    checked: root.hotkey;
+                    toggled(on) => {
+                        root.set-hotkey(on);
+                    }
+                }
             }
         }
 
@@ -465,7 +486,7 @@ export component SettingsWindow inherits SmallWindow {
             }
 
             Hint {
-                text: @tr("More can be faster, but some sites refuse it. Counts for downloads that start from now on.");
+                text: @tr("If a site refuses some, the download goes on with fewer. Counts for downloads that start from now on.");
             }
 
             Setting {

@@ -53,6 +53,10 @@ pub enum Request {
         /// Only the optional JavaScript engine.
         engine: bool,
     },
+    /// Show the files on a page.
+    ScanPage(PageScan),
+    /// Show the files on the page behind a link, or the file that it leads to.
+    ScanLink(LinkScan),
 }
 
 impl Request {
@@ -66,6 +70,8 @@ impl Request {
                 | Self::ListFormats(_)
                 | Self::StartMedia { .. }
                 | Self::GetHelpers { .. }
+                | Self::ScanPage(_)
+                | Self::ScanLink(_)
         )
     }
 }
@@ -112,6 +118,75 @@ impl fmt::Debug for VideoPage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("VideoPage")
     }
+}
+
+/// The links on a page, or a part of them: one message can't hold very many.
+/// Everything in here comes from outside.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageScan {
+    /// The same in every part of one list.
+    pub id: String,
+    pub url: String,
+    pub title: String,
+    pub user_agent: Option<String>,
+    /// Those for the page's own site.
+    pub cookies: Option<String>,
+    pub links: Vec<PageLink>,
+    /// Whether this is the last part.
+    pub last: bool,
+}
+
+/// Nothing in it may end up in a log.
+impl fmt::Debug for PageScan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PageScan")
+    }
+}
+
+/// A link that someone wants to look behind. Everything in here comes from outside.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkScan {
+    pub url: String,
+    /// The page with the link.
+    pub page_url: Option<String>,
+    pub user_agent: Option<String>,
+    /// Those for the site of the link.
+    pub cookies: Option<String>,
+}
+
+/// Nothing in it may end up in a log.
+impl fmt::Debug for LinkScan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("LinkScan")
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageLink {
+    /// A whole link, or a piece of text with one if `place` is `Text`.
+    pub url: String,
+    pub place: LinkPlace,
+    /// The name that the page wants for the file.
+    pub name: Option<String>,
+}
+
+/// Nothing in it may end up in a log.
+impl fmt::Debug for PageLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PageLink")
+    }
+}
+
+/// Where a page has a link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkPlace {
+    Text,
+    Link,
+    Image,
+    Video,
+    Audio,
+    Asset,
 }
 
 /// One line of the menu under a video.
@@ -237,7 +312,19 @@ mod tests {
             "{{\"type\":\"start_media\",\"page\":{page},\"choice\":\"mp3\"}}"
         ));
         let get = read(r#"{"type":"get_helpers","start":true,"engine":false}"#);
-        for request in [list, start, get] {
+        let scan = read(
+            r#"{"type":"scan_page","id":"1","url":"https://a.test/5ecret","title":"5ecret",
+                "cookies":"c=5ecret","last":true,"links":[
+                {"url":"https://a.test/5ecret","place":"image"},
+                {"url":"'http://a.test/5ecret'","place":"text","name":"5ecret"}]}"#,
+        );
+        let Request::ScanPage(part) = &scan else {
+            panic!("{scan:?}");
+        };
+        assert_eq!(part.links[0].place, LinkPlace::Image);
+        assert!(!format!("{part:?} {:?}", part.links).contains("5ecret"));
+        let link = read(r#"{"type":"scan_link","url":"https://a.test/5ecret"}"#);
+        for request in [list, start, get, scan, link] {
             assert!(request.is_for_browsers());
             assert!(!format!("{request:?}").contains("5ecret"));
         }

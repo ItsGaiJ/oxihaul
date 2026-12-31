@@ -44,6 +44,7 @@ pub enum Deed {
     Filter(i32),
     Limit(i32),
     Category(i32),
+    Grabber,
     Settings,
     Quit,
     Pause,
@@ -90,7 +91,8 @@ pub fn main() -> Vec<Item> {
         item(tr("Resume all"), Deed::ResumeAll),
         turn(Page::Show),
         turn(Page::Limits),
-        apart(tr("Settings…"), Deed::Settings),
+        apart(tr("Link grabber…"), Deed::Grabber),
+        item(tr("Settings…"), Deed::Settings),
         // Always here, for desktops without a tray.
         item(tr("Quit"), Deed::Quit),
     ]
@@ -128,17 +130,22 @@ pub fn download(row: &Row) -> Vec<Item> {
     items
 }
 
-/// A menu to pick one of several things from, with the way back on top.
+/// A menu to pick one of several things from. If it takes the place of the menu it
+/// opened from, the way back is on top.
 pub fn choices(
     page: Page,
+    replaces: bool,
     choices: impl IntoIterator<Item = (String, bool)>,
     deed: fn(i32) -> Deed,
 ) -> Vec<Item> {
-    let back = page.parent().unwrap_or(Page::Main);
-    let mut items = vec![item(page.title(), Deed::Turn(back))];
+    let back = page.parent().filter(|_| replaces);
+    let mut items: Vec<Item> = back
+        .map(|back| item(page.title(), Deed::Turn(back)))
+        .into_iter()
+        .collect();
     items.extend((0..).zip(choices).map(|(index, (title, chosen))| Item {
         chosen,
-        apart: index == 0,
+        apart: index == 0 && back.is_some(),
         ..item(title, deed(index))
     }));
     items
@@ -168,6 +175,22 @@ pub fn place(spot: Spot, (width, height): (i32, i32), screen: (i32, i32, i32, i3
         x.min(right - width).max(left),
         y.min(bottom - height).max(top),
     )
+}
+
+/// The place for a menu beside the one that it opens from: to its right, or to its
+/// left where there is no room. `from` has the left, the right and the height of the
+/// line that leads there.
+pub fn place_beside(
+    (left, right, y): (i32, i32, i32),
+    (width, height): (i32, i32),
+    screen: (i32, i32, i32, i32),
+) -> (i32, i32) {
+    let x = if right + width > screen.2 && left - width >= screen.0 {
+        left - width
+    } else {
+        right.min(screen.2 - width).max(screen.0)
+    };
+    (x, y.min(screen.3 - height).max(screen.1))
 }
 
 #[cfg(test)]
@@ -204,12 +227,38 @@ mod tests {
     }
 
     #[test]
-    fn a_list_starts_with_the_way_back() {
+    fn a_list_starts_with_the_way_back_if_it_needs_one() {
         let two = [("a".to_owned(), false), ("b".to_owned(), true)];
-        let items = choices(Page::Limits, two, Deed::Limit);
+        let items = choices(Page::Limits, true, two.clone(), Deed::Limit);
         let expected = [Deed::Turn(Page::Main), Deed::Limit(0), Deed::Limit(1)];
         assert_eq!(deeds(&items), expected);
         assert!(items[2].chosen && !items[1].chosen && !items[0].chosen);
+        // Beside the other menu, nobody needs a way back.
+        let items = choices(Page::Limits, false, two, Deed::Limit);
+        assert_eq!(deeds(&items), expected[1..]);
+        assert!(!items[0].apart);
+    }
+
+    #[test]
+    fn a_second_menu_opens_to_the_right_if_it_can() {
+        let screen = (0, 0, 1000, 800);
+        assert_eq!(
+            place_beside((300, 484, 100), (180, 150), screen),
+            (484, 100)
+        );
+        assert_eq!(
+            place_beside((800, 984, 100), (180, 150), screen),
+            (620, 100)
+        );
+        // Not below the screen, and never off it on a very small one.
+        assert_eq!(
+            place_beside((300, 484, 780), (180, 150), screen),
+            (484, 650)
+        );
+        assert_eq!(
+            place_beside((10, 190, 0), (180, 150), (0, 0, 300, 200)),
+            (120, 0)
+        );
     }
 
     #[test]

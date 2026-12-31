@@ -114,6 +114,8 @@ const AT_ONCE: &str = "at_once";
 const CONNECTIONS: &str = "connections";
 const SPEED_LIMIT: &str = "speed_limit";
 const LEFT_TYPES: &str = "left_types";
+const COUNT_LINKS: &str = "count_links";
+const HOTKEY: &str = "hotkey";
 const WINDOW: &str = "window";
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
@@ -710,6 +712,8 @@ impl Store {
                     CONNECTIONS => settings.connections = value.parse().ok(),
                     SPEED_LIMIT => settings.speed_limit = value.parse().ok(),
                     LEFT_TYPES => settings.left_types = value,
+                    COUNT_LINKS => settings.count_links = value == "1",
+                    HOTKEY => settings.hotkey = value == "1",
                     WINDOW => settings.window = read_place(&value),
                     // From a newer version.
                     _ => {}
@@ -725,7 +729,7 @@ impl Store {
             Some(folder) => Some(folder.to_str().ok_or(Error::BadFolder)?.to_owned()),
             None => None,
         };
-        let start = settings.start_without_asking.then(|| "1".to_owned());
+        let yes = |on: bool| on.then(|| "1".to_owned());
         let appearance = Some(settings.appearance)
             .filter(|chosen| *chosen != Appearance::default())
             .map(|chosen| chosen.as_str().to_owned());
@@ -738,7 +742,9 @@ impl Store {
             let change = db.transaction()?;
             for (name, value) in [
                 (FOLDER, folder),
-                (START_WITHOUT_ASKING, start),
+                (START_WITHOUT_ASKING, yes(settings.start_without_asking)),
+                (COUNT_LINKS, yes(settings.count_links)),
+                (HOTKEY, yes(settings.hotkey)),
                 (APPEARANCE, appearance),
                 (LANGUAGE, settings.language),
                 (AT_ONCE, at_once.map(|count| count.to_string())),
@@ -993,6 +999,8 @@ mod tests {
             connections: Some(16),
             speed_limit: Some(1 << 20),
             left_types: "pdf txt".into(),
+            count_links: true,
+            hotkey: true,
             window: Some(Place {
                 x: -1200,
                 y: 40,

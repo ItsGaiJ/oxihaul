@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { Appearance, Theme, Tone } from "theme.slint";
-import { Action, Choice, Entry, Row, Update } from "types.slint";
+import { Action, Choice, Entry, Link, Row, Update } from "types.slint";
 import { Button, Field, FolderLine, Icon, IconButton, Icons, Names, Scroller, WindowButtons } from "controls.slint";
 import { MenuList, MenuWindow } from "menu.slint";
 import { AddWindow, SettingsWindow } from "dialogs.slint";
+import { GrabWindow } from "grabber.slint";
 import { Tray } from "tray.slint";
 // Inter, under the SIL Open Font License (fonts/OFL.txt).
 import "../fonts/Inter-Medium.ttf";
 import "../fonts/Inter-SemiBold.ttf";
 
-export { Appearance, AddWindow, SettingsWindow, MenuWindow, Tray, Action, Choice, Entry, Row, Tone, Update }
+export { Appearance, AddWindow, GrabWindow, SettingsWindow, MenuWindow, Tray, Action, Choice, Entry, Link, Row, Tone, Update }
 
 // The question under the buttons.
 export enum Bar { none, remove, restart, delete-file, link }
@@ -293,6 +294,9 @@ export component MainWindow inherits Window {
                     self.focus();
                 }
                 selected(index) => {
+                    root.menu-selected(index);
+                }
+                opened(index) => {
                     root.menu-selected(index);
                 }
                 closed => {

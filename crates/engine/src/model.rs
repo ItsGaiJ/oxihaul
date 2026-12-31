@@ -195,6 +195,10 @@ pub struct Settings {
     pub speed_limit: Option<u64>,
     /// File types that stay with the browser, as in [`Category::extensions`].
     pub left_types: String,
+    /// Show at the tray icon how many links were copied.
+    pub count_links: bool,
+    /// Open the link grabber with a key, whatever program is in front.
+    pub hotkey: bool,
     /// Where the main window was.
     pub window: Option<Place>,
 }
@@ -210,6 +214,8 @@ impl Default for Settings {
             connections: None,
             speed_limit: None,
             left_types: String::new(),
+            count_links: false,
+            hotkey: false,
             window: None,
         }
     }

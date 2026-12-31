@@ -166,9 +166,13 @@ mod tests {
         for (folder, starts) in [
             (folder.join("ui"), &["tr("] as &[_]),
             (folder.join("src"), &["tr(", "fill("]),
+            (folder.join("src/ui"), &["tr(", "fill("]),
         ] {
             for file in fs::read_dir(folder).unwrap() {
                 let path = file.unwrap().path();
+                if path.is_dir() {
+                    continue;
+                }
                 let code = fs::read_to_string(&path).unwrap();
                 // Not the texts of the tests.
                 let code = code.split("#[cfg(test)]").next().unwrap();

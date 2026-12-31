@@ -15,12 +15,17 @@ use oxihaul_engine::{
     Category, Cookies, Download, Engine, Error, Id, NewDownload, Problem, Progress, Running,
     Settings, SiteRule, Sort, State,
 };
+use oxihaul_grabber::Url;
 use oxihaul_media::{Fetch, Helper, Media, Page};
-use oxihaul_protocol::{Answer, BrowserDownload, Format, FormatKind, VideoPage};
+use oxihaul_protocol::{
+    Answer, BrowserDownload, Format, FormatKind, LinkScan, PageScan, VideoPage,
+};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout};
 
+use crate::grab::{Grabber, Source};
+use crate::results::Visit;
 use crate::ui::{self, News, Question, Row, Ui};
 use crate::update::{self, Version};
 use crate::view;
@@ -37,7 +42,6 @@ const SLOW: Duration = Duration::from_secs(1);
 const INSTALLING: Duration = Duration::from_secs(120);
 
 /// What the user can do.
-#[derive(Debug)]
 pub enum Command {
     /// A window opened and needs updates.
     Opened,
@@ -46,6 +50,18 @@ pub enum Command {
     Look(String),
     /// Downloads a link now, or when it's its turn in the queue.
     Add(NewDownload, When),
+    /// The same for several, in this order.
+    AddMany(Vec<NewDownload>, When),
+    /// Looks for links in what someone pasted.
+    Grab(Source),
+    /// A part of the links on a page in the browser.
+    ScanPage(PageScan, mpsc::Sender<Answer>),
+    /// The browser wants to know what is behind a link.
+    ScanLink(LinkScan, mpsc::Sender<Answer>),
+    /// Asks the servers of links that a search found, by its number.
+    CheckLinks(u64, Visit, Vec<(usize, Url)>),
+    /// The window of the link grabber is closed.
+    StopGrab,
     /// Takes over a download from the browser, if the server agrees. The answer
     /// must be followed by one of the next two.
     Catch(BrowserDownload, mpsc::Sender<Result<Id, String>>),
@@ -143,6 +159,7 @@ struct Backend {
     engine: Engine,
     data_dir: PathBuf,
     events: UnboundedSender<Event>,
+    grabber: Grabber,
     /// How many downloads run before those in the queue have to wait.
     at_once: u32,
     notifications: bool,
@@ -193,6 +210,7 @@ pub async fn run(
         engine,
         data_dir,
         events: sender,
+        grabber: Grabber::default(),
         at_once: settings.at_once,
         notifications,
         window_open: false,
@@ -341,6 +359,21 @@ impl Backend {
                     Ok(Event::Queued)
                 });
             }
+            Command::AddMany(list, when) => {
+                self.spawn(async move { add_many(&engine, list, when).await });
+            }
+            Command::Grab(source) => self.grabber.start(source),
+            Command::ScanPage(part, reply) => {
+                let _ = reply.send(self.grabber.take(part));
+            }
+            Command::ScanLink(link, reply) => {
+                self.grabber.start(Source::Link(link));
+                let _ = reply.send(Answer::Done);
+            }
+            Command::CheckLinks(number, visit, links) => {
+                self.grabber.check(number, &visit, links);
+            }
+            Command::StopGrab => self.grabber.stop(),
             Command::Catch(download, reply) => {
                 let events = self.events.clone();
                 tokio::spawn(async move {
@@ -771,6 +804,32 @@ async fn install(data_dir: &Path, version: Version) -> Result<(), String> {
 async fn start(engine: &Engine, id: Id) -> Result<Event, String> {
     let running = engine.start(id).await.map_err(|error| sentence(&error))?;
     Ok(Event::Started(running))
+}
+
+/// Adds downloads and puts them in the queue: before the others, or after them. One
+/// alone starts at once, as from the window for a new download.
+async fn add_many(engine: &Engine, list: Vec<NewDownload>, when: When) -> Result<Event, String> {
+    let mut ids = Vec::new();
+    let mut problem = None;
+    for new in list {
+        match engine.add(new).await {
+            Ok(id) => ids.push(id),
+            // The others may still work.
+            Err(error) => problem = Some(sentence(&error)),
+        }
+    }
+    if let (When::Now, [id], None) = (when, ids.as_slice(), &problem) {
+        return start(engine, *id).await;
+    }
+    let queued = match when {
+        When::Now => engine.queue_first(&ids).await,
+        When::Queued => engine.queue(&ids).await,
+    };
+    queued.map_err(|error| sentence(&error))?;
+    if let Some(problem) = problem {
+        ui::run(move |ui| ui.show_notice(&problem));
+    }
+    Ok(Event::Queued)
 }
 
 async fn list_formats(media: &Media, page: VideoPage) -> Answer {

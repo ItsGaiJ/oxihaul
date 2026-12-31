@@ -7,7 +7,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use oxihaul_engine::{Config, Download, Engine, NewDownload, Settings, State};
+use oxihaul_engine::{Config, DEFAULT_CONNECTIONS, Download, Engine, NewDownload, Settings, State};
 use oxihaul_protocol::{Answer, Request, read, write};
 use oxihaul_test_server::{Behaviour, TestServer};
 use tempfile::TempDir;
@@ -109,6 +109,7 @@ async fn wait_for(engine: &Engine, state: State) -> Download {
 #[tokio::test(flavor = "multi_thread")]
 async fn opening_and_closing_the_window_20_times_leaves_a_download_alone() {
     const SIZE: usize = 60_000_000;
+    const CONNECTIONS: usize = DEFAULT_CONNECTIONS as usize;
     let dir = tempfile::tempdir().unwrap();
     let server = TestServer::start().await;
     let file = Behaviour {
@@ -125,7 +126,7 @@ async fn opening_and_closing_the_window_20_times_leaves_a_download_alone() {
     assert_eq!(app.ask(Request::ResumeAll), Answer::Done);
     wait_for(&engine, State::Downloading).await;
     // All connections are open by the time some data is on disk.
-    wait_until("download", || server.stats("/a.bin").active == 8);
+    wait_until("download", || server.stats("/a.bin").active == CONNECTIONS);
     let before = server.stats("/a.bin").requests.len();
 
     let mut written = 0;
@@ -142,7 +143,7 @@ async fn opening_and_closing_the_window_20_times_leaves_a_download_alone() {
     }
     let stats = server.stats("/a.bin");
     assert_eq!(stats.requests.len(), before, "a connection was lost");
-    assert_eq!(stats.active, 8, "a connection was lost");
+    assert_eq!(stats.active, CONNECTIONS, "a connection was lost");
     assert!(written > 0);
 
     server.change("/a.bin", |file| file.speed = None);

@@ -148,6 +148,8 @@ fn serve_one(mut stream: Stream, commands: &UnboundedSender<Command>) -> io::Res
             engine,
             reply,
         }),
+        Request::ScanPage(part) => wait(commands, |reply| Command::ScanPage(part, reply)),
+        Request::ScanLink(link) => wait(commands, |reply| Command::ScanLink(link, reply)),
         request => answer(request),
     };
     write(&mut stream, &answer)
