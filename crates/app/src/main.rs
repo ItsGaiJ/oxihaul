@@ -183,8 +183,10 @@ fn unregister(data_dir: &Path) -> Result<()> {
 
 fn set_up_notifications(data_dir: &Path) -> Result<()> {
     let icon = data_dir.join(ICON);
-    if !icon.exists() {
-        fs::write(&icon, include_bytes!("../assets/icon.png"))?;
+    let drawn = include_bytes!("../assets/icon.png");
+    // An older Oxihaul may have left its own.
+    if fs::read(&icon).ok().as_deref() != Some(drawn.as_slice()) {
+        fs::write(&icon, drawn)?;
     }
     Ok(oxihaul_platform::set_up_notifications(
         &std::path::absolute(icon)?,
