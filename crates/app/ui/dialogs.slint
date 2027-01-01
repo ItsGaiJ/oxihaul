@@ -4,7 +4,7 @@
 
 import { Appearance, Theme, Tone } from "theme.slint";
 import { Choice, Program, Update } from "types.slint";
-import { Button, Check, Field, FolderBox, Icons, Names, Picker, Segmented, Stepper, TitleButton } from "controls.slint";
+import { Button, Check, Field, FolderBox, Icons, Logo, Names, Picker, Segmented, Stepper, TitleButton } from "controls.slint";
 
 // As large as its content, with a title line that moves it.
 component SmallWindow inherits Window {
@@ -828,10 +828,9 @@ export component SettingsWindow inherits SmallWindow {
             spacing: 8px;
             HorizontalLayout {
                 spacing: 10px;
-                Image {
+                Logo {
                     width: 32px;
                     height: 32px;
-                    source: @image-url("../assets/icon.png");
                 }
 
                 VerticalLayout {

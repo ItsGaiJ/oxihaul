@@ -2,7 +2,7 @@
 
 import { Appearance, Theme, Tone } from "theme.slint";
 import { Action, Choice, Entry, Link, Row, Update } from "types.slint";
-import { Button, Field, FolderLine, Icon, IconButton, Icons, Names, Scroller, WindowButtons } from "controls.slint";
+import { Button, Field, FolderLine, Icon, IconButton, Icons, Logo, Names, Scroller, WindowButtons } from "controls.slint";
 import { MenuList, MenuWindow } from "menu.slint";
 import { AddWindow, SettingsWindow } from "dialogs.slint";
 import { GrabWindow } from "grabber.slint";
@@ -344,10 +344,9 @@ export component MainWindow inherits Window {
                         padding: 3px;
                         padding-left: 7px;
                         spacing: 2px;
-                        Image {
-                            width: 16px;
-                            source: @image-url("../assets/icon.png");
-                            image-fit: contain;
+                        VerticalLayout {
+                            alignment: center;
+                            Logo { }
                         }
 
                         Rectangle {

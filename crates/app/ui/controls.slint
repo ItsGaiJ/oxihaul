@@ -39,6 +39,20 @@ export component Icon inherits Path {
     fill: transparent;
 }
 
+// Oxihaul's logo, in the colour of the theme. The pictures in `assets` have one
+// colour that shows on light and dark alike.
+export component Logo inherits Path {
+    width: 16px;
+    height: 16px;
+    // Small sizes have narrower gaps, whose edges sit on whole pixels.
+    commands: root.width < 24px
+        ? "M56.25 4.65A3.1 3.1 0 0 1 59.98 1.62A49.4 49.4 0 0 1 59.98 98.38A3.1 3.1 0 0 1 56.25 95.35L56.25 69.25A0.5 0.5 0 0 0 55.75 68.75L44.25 68.75A0.5 0.5 0 0 0 43.75 69.25L43.75 95.35A3.1 3.1 0 0 1 40.02 98.38A49.4 49.4 0 0 1 40.02 1.62A3.1 3.1 0 0 1 43.75 4.65L43.75 23.1A1.9 1.9 0 0 1 41.85 25L29.59 25A1.9 1.9 0 0 0 28.24 28.24L49.65 49.65A0.5 0.5 0 0 0 50.35 49.65L71.76 28.24A1.9 1.9 0 0 0 70.41 25L58.15 25A1.9 1.9 0 0 1 56.25 23.1Z"
+        : "M59 6.68A3 3 0 0 1 62.8 3.79A47.95 47.95 0 0 1 62.8 96.21A3 3 0 0 1 59 93.32L59 68A3 3 0 0 0 56 65L44 65A3 3 0 0 0 41 68L41 93.32A3 3 0 0 1 37.2 96.21A47.95 47.95 0 0 1 37.2 3.79A3 3 0 0 1 41 6.68L41 26A2 2 0 0 1 39 28L33.83 28A2 2 0 0 0 32.41 31.41L47.88 46.88A3 3 0 0 0 52.12 46.88L67.59 31.41A2 2 0 0 0 66.17 28L61 28A2 2 0 0 1 59 26Z";
+    viewbox-width: 100;
+    viewbox-height: 100;
+    fill: Theme.accent;
+}
+
 export component Button inherits Rectangle {
     in property <string> text;
     in property <bool> primary;
