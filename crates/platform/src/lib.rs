@@ -442,6 +442,11 @@ mod tests {
             ),
             "{error:?}"
         );
+        assert_eq!(
+            file.metadata().unwrap().len(),
+            0,
+            "it kept some of the room"
+        );
     }
 
     #[test]

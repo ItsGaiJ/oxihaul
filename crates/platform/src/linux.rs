@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use crate::unix;
@@ -25,16 +26,31 @@ pub fn show_in_folder(path: &Path) -> io::Result<()> {
     unix::launch("xdg-open", &[], path.parent().unwrap_or(path))
 }
 
-pub fn reserve(file: &File, _path: &Path, size: u64) -> io::Result<()> {
+pub fn reserve(file: &File, path: &Path, size: u64) -> io::Result<()> {
     if size > 0 {
         let length = i64::try_from(size).map_err(|_| io::ErrorKind::FileTooLarge)?;
+        let before = file.metadata()?;
+        // Otherwise Linux takes all the room there is before it gives up, and other
+        // programs have none meanwhile. Some file systems always say they have none.
+        let missing = size.saturating_sub(before.blocks().saturating_mul(512));
+        if let Some(folder) = path.parent()
+            && let Ok(room) = room(folder)
+            && room.free > 0
+            && missing > room.free
+        {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
         // SAFETY: the descriptor stays open for the whole call.
         if unsafe { libc::fallocate64(file.as_raw_fd(), 0, 0, length) } != 0 {
             let error = io::Error::last_os_error();
             match error.raw_os_error() {
                 // This file system can't reserve space, so only set the size.
                 Some(libc::EOPNOTSUPP | libc::ENOSYS) => {}
-                _ => return Err(error),
+                _ => {
+                    // It may have got a part of the room.
+                    let _ = file.set_len(before.len());
+                    return Err(error);
+                }
             }
         }
     }
