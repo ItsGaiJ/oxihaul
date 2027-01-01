@@ -286,6 +286,8 @@ async fn serve(mut stream: TcpStream, files: &Files) -> io::Result<()> {
 struct Asked {
     method: String,
     path: String,
+    /// The path and what follows the question mark.
+    target: String,
     headers: HashMap<String, String>,
 }
 
@@ -305,6 +307,7 @@ async fn read_request(stream: &mut TcpStream, waiting: &mut Vec<u8>) -> io::Resu
     let method = first.next().unwrap_or_default().to_owned();
     let target = first.next().unwrap_or("/");
     let path = target.split('?').next().unwrap_or("/").to_owned();
+    let target = target.to_owned();
     let headers: HashMap<_, _> = lines
         .filter_map(|line| line.split_once(':'))
         .map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_owned()))
@@ -323,6 +326,7 @@ async fn read_request(stream: &mut TcpStream, waiting: &mut Vec<u8>) -> io::Resu
     Ok(Some(Asked {
         method,
         path,
+        target,
         headers,
     }))
 }
@@ -459,7 +463,11 @@ fn accept<'a>(files: &'a Files, asked: &'a Asked) -> Option<(Plan, bool, Active<
 }
 
 /// Returns whether the connection can take another request.
-async fn answer(stream: &mut TcpStream, files: &Files, asked: Asked) -> io::Result<bool> {
+async fn answer(stream: &mut TcpStream, files: &Files, mut asked: Asked) -> io::Result<bool> {
+    // Mostly, what follows the question mark doesn't matter.
+    if files.lock().unwrap().contains_key(&asked.target) {
+        asked.path = asked.target.clone();
+    }
     let path = asked.path.as_str();
     let Some((plan, silent, _active)) = accept(files, &asked) else {
         let reply = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";

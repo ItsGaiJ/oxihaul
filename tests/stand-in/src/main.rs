@@ -36,7 +36,12 @@ fn main() {
 
 fn run(arguments: &[String]) -> Result<()> {
     let mut line = String::new();
-    let (options, link) = if arguments.iter().any(|one| one == "--batch-file=-") {
+    let given = arguments
+        .iter()
+        .find_map(|one| one.strip_prefix("--load-info-json="));
+    let (options, link) = if given.is_some() {
+        (arguments, "")
+    } else if arguments.iter().any(|one| one == "--batch-file=-") {
         std::io::stdin().read_line(&mut line)?;
         (arguments, line.trim_end())
     } else {
@@ -58,11 +63,17 @@ fn run(arguments: &[String]) -> Result<()> {
     }
 
     let mut page = Vec::new();
-    let (status, mut body) = get(link, 0)?;
-    if status != 200 {
-        return Err(format!("[a] b: Unable to download webpage: HTTP Error {status}: x").into());
+    if let Some(file) = given {
+        page = fs::read(file)?;
+    } else {
+        let (status, mut body) = get(link, 0)?;
+        if status != 200 {
+            return Err(
+                format!("[a] b: Unable to download webpage: HTTP Error {status}: x").into(),
+            );
+        }
+        body.read_to_end(&mut page)?;
     }
-    body.read_to_end(&mut page)?;
     let Ok(info) = serde_json::from_slice::<Value>(&page) else {
         return Err(format!("Unsupported URL: {link}").into());
     };
@@ -89,7 +100,19 @@ fn run(arguments: &[String]) -> Result<()> {
         } else {
             format!("media.{extension}")
         };
-        fetch(format["url"].as_str().ok_or("no link")?, &name, limit)?;
+        if let Some(pieces) = format["fragments"].as_array() {
+            let mut all = Vec::new();
+            for piece in pieces {
+                let (status, mut body) = get(piece["url"].as_str().ok_or("no link")?, 0)?;
+                if status != 200 {
+                    return Err(format!("fragment not found: HTTP Error {status}").into());
+                }
+                body.read_to_end(&mut all)?;
+            }
+            fs::write(&name, all)?;
+        } else {
+            fetch(format["url"].as_str().ok_or("no link")?, &name, limit)?;
+        }
         files.push(PathBuf::from(name));
     }
     // As the real one, only complain about the end now.

@@ -1358,6 +1358,8 @@ async fn video(test: &Setup, choice: &str, more: serde_json::Value) -> NewDownlo
         url: add_video(test, more),
         referer: None,
         media_url: None,
+        streams: Vec::new(),
+        title: None,
     };
     let listing = test.engine.media().list(&page).await.unwrap();
     let choice = listing.choice(choice).unwrap();

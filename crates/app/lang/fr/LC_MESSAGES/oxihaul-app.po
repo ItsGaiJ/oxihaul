@@ -654,6 +654,9 @@ msgstr "Il faut FFmpeg, qui n'est pas encore là. Installez-le dans les réglage
 msgid "There is no video on this page that Oxihaul can download."
 msgstr "Il n'y a pas de vidéo qu'Oxihaul puisse télécharger sur cette page."
 
+msgid "There is nothing to download yet. Play the video for a moment, then try again."
+msgstr "Il n'y a encore rien à télécharger. Lancez la vidéo un instant, puis réessayez."
+
 msgid "This video is copy-protected, so it can't be downloaded."
 msgstr "Cette vidéo est protégée contre la copie et ne peut pas être téléchargée."
 

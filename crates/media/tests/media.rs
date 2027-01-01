@@ -3,9 +3,12 @@
 use std::fs;
 use std::io::{Cursor, Write};
 use std::path::Path;
+use std::process::Command;
 use std::time::Duration;
 
-use oxihaul_media::{Error, Fetch, Helper, Media, Order, Page, Recipe, Step, Then, Updates};
+use oxihaul_media::{
+    Error, Fetch, Helper, Media, Order, Page, Recipe, Step, Stream, StreamKind, Then, Updates,
+};
 use oxihaul_test_server::{Behaviour, TestServer};
 use serde_json::json;
 use tokio::time::timeout;
@@ -15,6 +18,8 @@ fn page(url: String) -> Page {
         url,
         referer: None,
         media_url: None,
+        streams: Vec::new(),
+        title: None,
     }
 }
 
@@ -239,6 +244,152 @@ async fn says_what_is_wrong() {
     assert_eq!(list(&video).await, Ok("Clip".into()));
 }
 
+fn stream(kind: StreamKind, links: &[String]) -> Stream {
+    Stream {
+        kind,
+        links: links.to_vec(),
+        size: Some(1000),
+        referer: Some("http://player.test/".into()),
+        origin: Some("http://player.test".into()),
+        user_agent: Some("Firefox".into()),
+    }
+}
+
+/// Lists what a player on an unknown page loaded, and downloads the first choice.
+async fn download_streams(
+    server: &TestServer,
+    media: &Media,
+    streams: Vec<Stream>,
+) -> Result<Vec<u8>, Error> {
+    let page = Page {
+        streams,
+        title: Some(" Episode 1 ".into()),
+        ..page(server.add("/player", Behaviour::page("<html>")))
+    };
+    let listing = media.list(&page).await?;
+    assert_eq!(listing.title, "Episode 1");
+    assert_eq!(listing.referer.as_deref(), Some("http://player.test/"));
+    let choice = &listing.choices[0];
+    assert_eq!(choice.extension, "mp4");
+    // As it is stored with the download.
+    let recipe = serde_json::to_string(&choice.recipe).unwrap();
+    let recipe: Recipe = serde_json::from_str(&recipe).unwrap();
+    assert_eq!(recipe, choice.recipe);
+    let work = tempfile::tempdir().unwrap();
+    let order = Order {
+        referer: listing.referer.as_deref(),
+        ..order(&listing.link, &recipe, work.path())
+    };
+    let file = media.download(order, |_| {}).await?;
+    Ok(fs::read(file).unwrap())
+}
+
+/// How a piece in the oldest format begins: each of its packets has the same mark.
+fn transport() -> Vec<u8> {
+    let mut start = vec![0; 189];
+    (start[0], start[188]) = (0x47, 0x47);
+    start
+}
+
+/// Adds files that begin like those of a video, and returns all of them together.
+fn add_pieces(server: &TestServer, start: &[u8], paths: &[String]) -> Vec<u8> {
+    let mut all = Vec::new();
+    for (path, number) in paths.iter().zip(0..) {
+        let piece = [start, &[number; 900]].concat();
+        server.add(path, Behaviour::contents(piece.clone()));
+        all.extend(piece);
+    }
+    all
+}
+
+#[tokio::test]
+async fn videos_in_pieces_are_put_together() {
+    let server = TestServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    oxihaul_stand_in::install(dir.path(), &[Helper::YtDlp, Helper::Ffmpeg]);
+    let media = Media::new(dir.path());
+    let link = |path: &str| server.url(path);
+    let links = |paths: &[String]| paths.iter().map(|path| link(path)).collect::<Vec<_>>();
+    let get = async |streams| download_streams(&server, &media, streams).await;
+
+    // A list with the pieces is all that yt-dlp needs.
+    let list = stream(StreamKind::Playlist, &[add_video(&server)]);
+    let joined = all(&server, &["/v", "/a"]);
+    assert!(get(vec![list]).await.unwrap() == joined);
+
+    // Only a few of them were seen, and the last one tells where they end.
+    let times = ["0", "0.2", "0.4", "0.6", "0.8", "1", "1.2"];
+    let paths = times.map(|time| format!("/get?v=5&t={time}"));
+    let whole = add_pieces(&server, &transport(), &paths);
+    let seen = stream(StreamKind::Pieces, &links(&paths[1..4]));
+    assert!(get(vec![seen]).await.unwrap() == whole);
+    let told = &server.stats(&paths[6]).requests[0].headers;
+    assert_eq!(told["referer"], "http://player.test/");
+    assert_eq!(told["origin"], "http://player.test");
+    assert_eq!(told["user-agent"], "Firefox");
+
+    // These need the start of the file before them.
+    let start = [String::from("/a/start.mp4")];
+    let whole = add_pieces(&server, b"\0\0\0\x18ftyp", &start);
+    let paths: Vec<String> = (1..=40)
+        .map(|number| format!("/a/{number:03}.m4s"))
+        .collect();
+    let whole = [whole, add_pieces(&server, b"\0\0\0\x18moof", &paths)].concat();
+    let other = server.add("/b.mp4", Behaviour::contents(*b"\0\0\0\x18ftypother"));
+    let seen = vec![
+        stream(StreamKind::Pieces, &[other]),
+        stream(StreamKind::Pieces, &links(&start)),
+        stream(StreamKind::Pieces, &links(&paths[17..20])),
+    ];
+    assert!(get(seen.clone()).await.unwrap() == whole);
+    assert_eq!(get(seen[2..].to_vec()).await, Err(Error::NothingFound));
+
+    // Parts of one file, where either the header or the link says which one.
+    let file = [String::from("/file.mp4")];
+    let whole = add_pieces(&server, b"\0\0\0\x18ftyp", &file);
+    let parts = stream(StreamKind::File, &[link("/file.mp4?r=0.2718281828")]);
+    assert!(get(vec![parts]).await.unwrap() == whole);
+    let parts = [0, 300].map(|from| link(&format!("/file.mp4?a=1&range={from}-{}", from + 299)));
+    let parts = Stream {
+        size: Some(300),
+        ..stream(StreamKind::Pieces, &parts)
+    };
+    assert!(get(vec![parts]).await.unwrap() == whole);
+}
+
+#[tokio::test]
+async fn pieces_that_make_no_sense_are_refused() {
+    let server = TestServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    oxihaul_stand_in::install(dir.path(), &[Helper::YtDlp, Helper::Ffmpeg]);
+    let media = Media::new(dir.path());
+    let links = |start: &str| [1, 2, 3].map(|number| server.url(&format!("{start}{number}")));
+    let get = async |start: &str| {
+        let seen = stream(StreamKind::Pieces, &links(start));
+        download_streams(&server, &media, vec![seen]).await
+    };
+    let add = |path: &str, start: &[u8]| {
+        let piece = [start, &[7; 900]].concat();
+        server.add(path, Behaviour::contents(piece));
+    };
+    // This server has an answer to every number.
+    add("/endless", &transport());
+    assert_eq!(get("/endless?n=").await, Err(Error::NothingFound));
+    assert!(server.stats("/endless").requests.len() < 60);
+    // Nobody but the player can read these.
+    for number in 1..4 {
+        add(&format!("/scrambled/{number}"), b"\x99");
+    }
+    assert_eq!(get("/scrambled/").await, Err(Error::NothingFound));
+    // Each link worked once, for the player.
+    for number in 1..4 {
+        add(&format!("/once/{number}"), &transport());
+        let path = format!("/once/{number}");
+        server.change(&path, |file| file.requests_left = Some(0));
+    }
+    assert_eq!(get("/once/").await, Err(Error::NothingFound));
+}
+
 fn zip(files: &[(&str, &[u8])]) -> Vec<u8> {
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     for (name, data) in files {
@@ -391,4 +542,129 @@ async fn gets_helpers_only_if_they_are_the_published_ones() {
     assert!(matches!(get(&[Helper::Deno]).await, Fetch::Failed(_)));
     assert_eq!(entries(), before);
     assert!(!dir.path().join("outside").exists());
+}
+
+/// Makes short clips with the real FFmpeg, offers them as different players do, and
+/// checks what the real yt-dlp makes of them. Set `OXIHAUL_TEST_PROGRAMS` to a folder
+/// with the programs, as Oxihaul keeps them in its own.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the real programs"]
+async fn real_programs_put_pieces_together() {
+    let programs = std::env::var_os("OXIHAUL_TEST_PROGRAMS").expect("set OXIHAUL_TEST_PROGRAMS");
+    let media = Media::new(Path::new(&programs));
+    let ffmpeg = media.helpers().find(Helper::Ffmpeg).unwrap().program;
+    let ffprobe = ffmpeg.with_file_name(format!("ffprobe{}", std::env::consts::EXE_SUFFIX));
+    let clips = tempfile::tempdir().unwrap();
+    let make = |arguments: &str| {
+        let input = "-v error -f lavfi -i testsrc2=size=640x360:rate=25:duration=12 \
+                     -f lavfi -i sine=duration=12 -c:v libx264 -g 50 -c:a aac";
+        let status = Command::new(&ffmpeg)
+            .args(input.split_whitespace())
+            .args(arguments.split_whitespace())
+            .current_dir(clips.path())
+            .status();
+        assert!(status.unwrap().success());
+    };
+    make(
+        "-f dash -seg_duration 2 -init_seg_name start-$RepresentationID$.mp4 \
+          -media_seg_name p$RepresentationID$-$Number%03d$.m4s dash.mpd",
+    );
+    make("-f hls -hls_time 2 -hls_list_size 0 -hls_segment_filename t%d.ts hls.m3u8");
+    make("-map 0:v video.mp4");
+    make("-map 1:a sound.m4a");
+
+    let server = TestServer::start().await;
+    for entry in fs::read_dir(clips.path()).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let kind = match path.extension().unwrap().to_str().unwrap() {
+            "mpd" => "application/dash+xml",
+            "m3u8" => "application/vnd.apple.mpegurl",
+            _ => "video/mp4",
+        };
+        let file = Behaviour {
+            content_type: Some(kind.into()),
+            ..Behaviour::contents(fs::read(&path).unwrap())
+        };
+        // The same pieces again, for a player that counts seconds.
+        if let Some(number) = name
+            .strip_prefix('t')
+            .and_then(|name| name.strip_suffix(".ts"))
+        {
+            let time = number.parse::<f64>().unwrap() / 5.0;
+            server.add(&format!("/get?t={time}"), file.clone());
+        }
+        server.add(&format!("/{name}"), file);
+    }
+
+    let pieces = |links: &[&str]| {
+        let links: Vec<String> = links.iter().map(|link| server.url(link)).collect();
+        stream(StreamKind::Pieces, &links)
+    };
+    let one = |kind, link: &str| stream(kind, &[server.url(link)]);
+    for (name, streams) in [
+        ("a DASH list", vec![one(StreamKind::Playlist, "/dash.mpd")]),
+        ("an HLS list", vec![one(StreamKind::Playlist, "/hls.m3u8")]),
+        (
+            "pieces with a start, and sound of their own",
+            vec![
+                // Alike, except for the numbers.
+                pieces(&["/start-0.mp4", "/start-1.mp4"]),
+                pieces(&["/p0-002.m4s", "/p1-002.m4s", "/p0-003.m4s", "/p1-003.m4s"]),
+            ],
+        ),
+        (
+            "pieces that are named by their time",
+            vec![pieces(&["/get?t=0.2", "/get?t=0.4", "/get?t=0.6"])],
+        ),
+        (
+            "parts of two files",
+            vec![
+                one(StreamKind::File, "/video.mp4"),
+                one(StreamKind::File, "/sound.m4a"),
+            ],
+        ),
+    ] {
+        let start = std::time::Instant::now();
+        let data = download_streams(&server, &media, streams).await;
+        let file = clips.path().join("result.mp4");
+        fs::write(
+            &file,
+            data.unwrap_or_else(|error| panic!("{name}: {error}")),
+        )
+        .unwrap();
+        println!("{name}: {:?}", start.elapsed());
+        let output = Command::new(&ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-of",
+                "json",
+                "-show_streams",
+                "-show_format",
+            ])
+            .arg(&file)
+            .output()
+            .unwrap();
+        let found: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let kinds: Vec<_> = (0..2)
+            .map(|number| found["streams"][number]["codec_type"].as_str())
+            .collect();
+        assert_eq!(kinds, [Some("video"), Some("audio")], "{name}: {found}");
+        assert_eq!(found["streams"][0]["height"], 360, "{name}");
+        let length: f64 = found["format"]["duration"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((11.9..12.2).contains(&length), "{name}: {length}");
+        // All of it can be played.
+        let output = Command::new(&ffmpeg)
+            .args(["-v", "error", "-xerror", "-i"])
+            .arg(&file)
+            .args(["-f", "null", "-"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{name}: {output:?}");
+    }
 }

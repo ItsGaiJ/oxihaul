@@ -7,12 +7,15 @@ mod error;
 mod formats;
 pub mod github;
 mod helpers;
+mod pieces;
 mod run;
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,6 +27,7 @@ use tokio::time::{Instant, sleep, timeout};
 pub use error::Error;
 pub use formats::{Choice, Kind, Listing, Recipe, Then};
 pub use helpers::{Found, Helper, Helpers};
+pub use pieces::{Stream, StreamKind, Track};
 
 use run::{Line, Running};
 
@@ -43,6 +47,10 @@ const LOOKS_AT_ONCE: usize = 2;
 const MARK: &str = "oxihaul ";
 /// The name of the files in a download's own folder.
 const NAME: &str = "media";
+/// Tells yt-dlp about a video in pieces.
+const INFO: &str = "pieces.json";
+/// Lists of pieces to try, of all that a page loaded.
+const MOST_PLAYLISTS: usize = 4;
 /// Lines to keep for the message, if it fails.
 const KEPT_LINES: usize = 20;
 
@@ -65,6 +73,10 @@ pub struct Page {
     pub referer: Option<String>,
     /// The video's own link, in case nothing else is known about the page.
     pub media_url: Option<String>,
+    /// What its player loaded, for a video that isn't one file.
+    pub streams: Vec<Stream>,
+    /// What the browser calls the page. Those streams have no name of their own.
+    pub title: Option<String>,
 }
 
 #[derive(Debug)]
@@ -297,18 +309,95 @@ impl Media {
             .acquire()
             .await
             .map_err(|_| Error::Temporary("Oxihaul is closing.".into()))?;
-        let from_page = self.ask(&program, &page.url, page.referer.as_deref()).await;
+        let from_page = self.look_at_page(&program, page);
+        if page.streams.is_empty() {
+            return from_page.await;
+        }
+        // The page may take a while, only to say nothing. So both begin now.
+        let (mut from_page, mut from_streams) =
+            (pin!(from_page), pin!(self.look_at_streams(&program, page)));
+        let (from_page, from_streams) = tokio::select! {
+            biased;
+            answer = &mut from_page => match answer {
+                // The page knows more sizes, and the title.
+                Ok(listing) => return Ok(listing),
+                Err(Error::Protected) => return Err(Error::Protected),
+                Err(error) => (Err(error), from_streams.await),
+            },
+            answer = &mut from_streams => (from_page.await, answer),
+        };
+        match (from_page, from_streams) {
+            (Ok(listing), _) => Ok(listing),
+            (Err(Error::Protected), _) => Err(Error::Protected),
+            (_, Err(error @ (Error::Protected | Error::Live))) => Err(error),
+            (from_page, from_streams) => from_streams.or(from_page),
+        }
+    }
+
+    async fn look_at_page(&self, program: &Path, page: &Page) -> Result<Listing, Error> {
+        let referer = page.referer.as_deref();
+        let from_page = self.ask(program, &page.url, referer, &[]).await;
         let Some(link) = page.media_url.as_deref() else {
             return from_page;
         };
         match from_page {
             // The player shows it, so its own link may work.
             Err(Error::NothingFound | Error::Final(_)) => self
-                .ask(&program, link, Some(&page.url))
+                .ask(program, link, Some(&page.url), &[])
                 .await
                 .or(from_page),
             answer => answer,
         }
+    }
+
+    /// Finds a video through what its player loaded.
+    async fn look_at_streams(&self, program: &Path, page: &Page) -> Result<Listing, Error> {
+        let title = page.title.as_deref().map(str::trim);
+        let title = title.filter(|title| !title.is_empty()).unwrap_or("video");
+        let (lists, others): (Vec<_>, Vec<_>) = page
+            .streams
+            .iter()
+            .partition(|stream| stream.kind == StreamKind::Playlist);
+        let mut problem = Error::NothingFound;
+        for stream in lists.iter().take(MOST_PLAYLISTS) {
+            let (referer, headers) = (stream.referer.as_deref(), stream.headers());
+            let Some(link) = stream.links.first() else {
+                continue;
+            };
+            match self.ask(program, link, referer, &headers).await {
+                Ok(mut listing) => {
+                    listing.title = title.into();
+                    return Ok(listing);
+                }
+                Err(error @ (Error::Protected | Error::Live)) => return Err(error),
+                Err(error) => problem = error,
+            }
+        }
+        let Some(first) = others.first() else {
+            return Err(problem);
+        };
+        let ffmpeg = self.helpers.find(Helper::Ffmpeg).map(|found| found.program);
+        let ffprobe = ffmpeg.as_deref().and_then(|program| {
+            let name = program.file_name()?.to_str()?.replace("ffmpeg", "ffprobe");
+            Some(program.with_file_name(name)).filter(|program| program.is_file())
+        });
+        let tools = pieces::Tools {
+            client: &pieces::client()?,
+            ffprobe: ffprobe.as_deref(),
+            folder: &self.folder()?,
+        };
+        let (answer, tracks) = timeout(LONGEST_LOOK, pieces::look(&others, title, &tools))
+            .await
+            .map_err(|_| Error::Temporary("The site takes too long to answer.".into()))??;
+        let mut listing = formats::read(&answer, &page.url, ffmpeg.is_some())?;
+        listing.referer = first.referer.clone();
+        for choice in &mut listing.choices {
+            let recipe = &mut choice.recipe;
+            let needed = |track: &&Track| recipe.formats.split('+').any(|id| id == track.id);
+            recipe.tracks = tracks.iter().filter(needed).cloned().collect();
+            recipe.headers = first.headers();
+        }
+        Ok(listing)
     }
 
     async fn ask(
@@ -316,10 +405,11 @@ impl Media {
         program: &Path,
         link: &str,
         referer: Option<&str>,
+        headers: &[(String, String)],
     ) -> Result<Listing, Error> {
         let link = web_link(link)?;
         let look = async {
-            let quick = self.run(program, &link, referer, true).await;
+            let quick = self.run(program, &link, referer, headers, true).await;
             // A live video has nothing else, for example.
             let missed = match &quick {
                 Ok((_, errors)) => errors.iter().any(|line| {
@@ -329,7 +419,7 @@ impl Media {
                 Err(error) => matches!(error, Error::NothingFound | Error::Final(_)),
             };
             if missed && is_youtube(&link) {
-                return self.run(program, &link, referer, false).await;
+                return self.run(program, &link, referer, headers, false).await;
             }
             quick
         };
@@ -341,6 +431,9 @@ impl Media {
         let ffmpeg = self.helpers.find(Helper::Ffmpeg).is_some();
         let mut listing = formats::read(&answer, link.as_str(), ffmpeg)?;
         listing.referer = referer.map(String::from);
+        for choice in &mut listing.choices {
+            choice.recipe.headers = headers.to_vec();
+        }
         self.get_ready(program);
         Ok(listing)
     }
@@ -351,9 +444,10 @@ impl Media {
         program: &Path,
         link: &Url,
         referer: Option<&str>,
+        headers: &[(String, String)],
         quick: bool,
     ) -> Result<(String, Vec<String>), Error> {
-        let arguments = self.look_arguments(referer, quick);
+        let arguments = self.look_arguments(referer, headers, quick);
         let ready = self
             .ready
             .lock()
@@ -382,7 +476,7 @@ impl Media {
     /// Starts yt-dlp for the next page, because one often follows another. It
     /// doesn't go online before it has a link.
     fn get_ready(&self, program: &Path) {
-        let arguments = self.look_arguments(None, true);
+        let arguments = self.look_arguments(None, &[], true);
         let started = self
             .folder()
             .and_then(|folder| Running::waiting(program, &folder, &arguments));
@@ -413,8 +507,13 @@ impl Media {
     }
 
     /// The link itself comes later, so the program can start before it's known.
-    fn look_arguments(&self, referer: Option<&str>, quick: bool) -> Vec<String> {
-        let mut arguments = self.arguments(referer);
+    fn look_arguments(
+        &self,
+        referer: Option<&str>,
+        headers: &[(String, String)],
+        quick: bool,
+    ) -> Vec<String> {
+        let mut arguments = self.arguments(referer, headers);
         if quick {
             arguments.push(QUICK.into());
         }
@@ -424,7 +523,7 @@ impl Media {
 
     /// What every call needs. The user's own settings for yt-dlp don't count,
     /// because they could change names and folders.
-    fn arguments(&self, referer: Option<&str>) -> Vec<String> {
+    fn arguments(&self, referer: Option<&str>, headers: &[(String, String)]) -> Vec<String> {
         let mut arguments: Vec<String> = [
             "--ignore-config",
             "--no-plugin-dirs",
@@ -448,6 +547,9 @@ impl Media {
         if let Some(referer) = referer.and_then(|referer| web_link(referer).ok()) {
             arguments.push(format!("--add-headers=Referer:{referer}"));
         }
+        for (name, value) in headers {
+            arguments.push(format!("--add-headers={name}:{value}"));
+        }
         arguments
     }
 
@@ -468,10 +570,23 @@ impl Media {
             return Err(Error::NoFfmpeg);
         }
         let link = web_link(order.link)?;
+        let what = if recipe.tracks.is_empty() {
+            vec!["--".into(), link.into()]
+        } else {
+            let (tracks, headers) = (&recipe.tracks, &recipe.headers);
+            let info = pieces::info(tracks, link.as_str(), order.referer, headers);
+            fs::write(order.folder.join(INFO), info.to_string()).map_err(|error| {
+                match error.kind() {
+                    io::ErrorKind::StorageFull => Error::DiskFull,
+                    _ => Error::Final(error.to_string()),
+                }
+            })?;
+            vec![format!("--load-info-json={INFO}")]
+        };
         let arguments = [
-            self.arguments(order.referer),
+            self.arguments(order.referer, &recipe.headers),
             order_arguments(&order),
-            vec!["--".into(), link.into()],
+            what,
         ]
         .concat();
 

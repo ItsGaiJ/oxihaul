@@ -135,6 +135,12 @@ pub struct VideoPage {
     pub referer: Option<String>,
     /// The video's own link, if it is a file.
     pub media_url: Option<String>,
+    /// What its player loaded, if it isn't.
+    #[serde(default)]
+    pub streams: Vec<VideoStream>,
+    /// The title of the tab.
+    #[serde(default)]
+    pub title: Option<String>,
 }
 
 /// Nothing in it may end up in a log.
@@ -142,6 +148,38 @@ impl fmt::Debug for VideoPage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("VideoPage")
     }
+}
+
+/// Something that a video player loaded. Everything in here comes from outside.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoStream {
+    pub kind: StreamKind,
+    /// Some of the links, in the order in which they were loaded.
+    pub links: Vec<String>,
+    /// How long the file is, or the first piece.
+    pub size: Option<u64>,
+    /// As in the headers that the browser sent.
+    pub referer: Option<String>,
+    pub origin: Option<String>,
+    pub user_agent: Option<String>,
+}
+
+/// Nothing in it may end up in a log.
+impl fmt::Debug for VideoStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("VideoStream")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamKind {
+    /// A list of the pieces.
+    Playlist,
+    /// One file, of which the player asked for several parts.
+    File,
+    /// Files of their own.
+    Pieces,
 }
 
 /// The links on a page, or a part of them: one message can't hold very many.

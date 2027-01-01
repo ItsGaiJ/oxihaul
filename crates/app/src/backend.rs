@@ -18,7 +18,8 @@ use oxihaul_engine::{
 use oxihaul_grabber::Url;
 use oxihaul_media::{Fetch, Helper, Media, Page, Updates};
 use oxihaul_protocol::{
-    Answer, BrowserDownload, Format, FormatKind, LinkScan, PageScan, SiteChoice, VideoPage,
+    Answer, BrowserDownload, Format, FormatKind, LinkScan, PageScan, SiteChoice, StreamKind,
+    VideoPage, VideoStream,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
@@ -921,11 +922,18 @@ async fn list_formats(media: &Media, page: VideoPage) -> Answer {
         }
         Some(_) => {}
     }
+    let nothing_played = page.media_url.is_none() && page.streams.is_empty();
     let listing = match media.list(&place(page)).await {
         Ok(listing) => listing,
         Err(error) => {
             tracing::info!("no formats: {error}");
-            return failed(&error.to_string());
+            // Many players load nothing before that.
+            return match error {
+                oxihaul_media::Error::NothingFound if nothing_played => failed(
+                    "There is nothing to download yet. Play the video for a moment, then try again.",
+                ),
+                _ => failed(&error.to_string()),
+            };
         }
     };
     let formats = listing.choices.iter().map(|choice| Format {
@@ -952,6 +960,23 @@ fn place(page: VideoPage) -> Page {
         url: page.url,
         referer: page.referer,
         media_url: page.media_url,
+        streams: page.streams.into_iter().map(stream).collect(),
+        title: page.title,
+    }
+}
+
+fn stream(stream: VideoStream) -> oxihaul_media::Stream {
+    oxihaul_media::Stream {
+        kind: match stream.kind {
+            StreamKind::Playlist => oxihaul_media::StreamKind::Playlist,
+            StreamKind::File => oxihaul_media::StreamKind::File,
+            StreamKind::Pieces => oxihaul_media::StreamKind::Pieces,
+        },
+        links: stream.links,
+        size: stream.size,
+        referer: stream.referer,
+        origin: stream.origin,
+        user_agent: stream.user_agent,
     }
 }
 

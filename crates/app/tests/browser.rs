@@ -452,6 +452,8 @@ fn video_page(test: &Setup) -> VideoPage {
         url: test.server.add("/watch", Behaviour::page(page.to_string())),
         referer: Some("http://a.test/around".into()),
         media_url: None,
+        streams: Vec::new(),
+        title: None,
     }
 }
 
@@ -529,6 +531,8 @@ async fn a_video_from_a_real_site() {
         url,
         referer: None,
         media_url: None,
+        streams: Vec::new(),
+        title: None,
     };
     let start = Instant::now();
     let mut answer = test.ask(&Request::ListFormats(page.clone()));

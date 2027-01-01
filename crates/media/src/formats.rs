@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::Error;
+use crate::pieces::Track;
 
 /// Longest title in a file name, so that paths stay short enough for Windows.
 const LONGEST_TITLE: usize = 120;
@@ -77,6 +78,12 @@ pub struct Recipe {
     pub extension: String,
     /// How much there is to download, if known.
     pub size: Option<u64>,
+    /// What else to tell the server, as the browser did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<(String, String)>,
+    /// Where the formats are, if yt-dlp can't find them by itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tracks: Vec<Track>,
 }
 
 /// What happens to the formats once they are downloaded.
@@ -346,6 +353,8 @@ fn videos(formats: &[Format], ffmpeg: bool) -> Vec<Choice> {
             _ => None,
         };
         let extension = match (format.extension, audio) {
+            // The same video, in a file that more players know.
+            ("ts", None) if ffmpeg => "mp4",
             (own, None) => own,
             ("mp4", Some(audio)) if ["m4a", "mp4", "aac"].contains(&audio.extension) => "mp4",
             ("webm", Some(audio)) if ["webm", "weba", "opus"].contains(&audio.extension) => "webm",
@@ -391,10 +400,13 @@ fn videos(formats: &[Format], ffmpeg: bool) -> Vec<Choice> {
                     formats,
                     then: match audio {
                         Some(_) => Then::Join,
+                        None if extension != video.extension => Then::Repack,
                         None => Then::Nothing,
                     },
                     extension: extension.into(),
                     size,
+                    headers: Vec::new(),
+                    tracks: Vec::new(),
                 },
             }
         })
@@ -432,6 +444,8 @@ fn audio(formats: &[Format], duration: Option<f64>, ffmpeg: bool) -> Vec<Choice>
                 then,
                 extension: extension.into(),
                 size: format.size,
+                headers: Vec::new(),
+                tracks: Vec::new(),
             },
         }
     };
