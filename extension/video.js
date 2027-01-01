@@ -26,6 +26,9 @@
   const CONTROLS = `a, button, input, select, textarea, label, summary, [onclick],
     [contenteditable], [role=button], [role=link], [role=tab], [role=menuitem]`;
   const PLAYERS = "video, iframe, embed, object";
+  /** How often to ask the page around a frame, which may still be loading. */
+  const MOST_TRIES = 6;
+  const TRYING = 500;
 
   const text = (name, ...values) => browser.i18n.getMessage(name, values);
 
@@ -68,6 +71,7 @@
   let told = "null";
   /** Whether that page shows the button. Not known before it answers. */
   let isAround;
+  let tries = 0;
   let pointer = { x: -1, y: -1, at: 0 };
   let hiding;
   let pointing;
@@ -286,9 +290,23 @@
     } catch {
       // The extension was updated or removed under this page.
     }
-    if (news && text === told && isAround !== answer) {
+    if (!news || text !== told) {
+      return;
+    }
+    if (isAround !== answer) {
       isAround = answer;
       plan();
+    }
+    if (answer) {
+      tries = 0;
+    } else if (tries < MOST_TRIES) {
+      tries += 1;
+      setTimeout(() => {
+        if (text === told) {
+          told = "null";
+          tellAround(news);
+        }
+      }, TRYING * tries);
     }
   }
 
