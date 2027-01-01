@@ -43,6 +43,10 @@ Firefox forgets a temporary add-on when it closes, so repeat steps 3 and 4 then.
 
     cargo test -p oxihaul-app --test firefox -- --ignored the_menu
 
+`the_pieces` tries players that load a video piece by piece:
+
+    cargo test -p oxihaul-app --test firefox -- --ignored the_pieces
+
 `the_popup` uses the toolbar button and downloads from the menu of a link:
 
     cargo test -p oxihaul-app --test firefox -- --ignored the_popup

@@ -94,7 +94,7 @@
     element("actions").hidden = true;
     element("formats").hidden = false;
     const listen = (button, type, act) => button.addEventListener(type, act);
-    oxihaulFormats(element("formats"), listen, () => {}).show({ url: tab.url });
+    oxihaulFormats(element("formats"), listen, () => {}).show({ url: tab.url, tab: tab.id });
   });
 
   /** Leaves something to the background script, which goes on without this. */

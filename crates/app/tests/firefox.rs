@@ -1016,6 +1016,111 @@ async fn the_popup_decides_what_is_caught() {
 }
 
 /// Set `OXIHAUL_TEST_LINK` to a file on a real site.
+/// Players that load their videos piece by piece, so the video has no link.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Firefox"]
+async fn the_pieces_of_a_video_are_found() {
+    let test = Setup::new().await;
+    let server = &test.server;
+    oxihaul_stand_in::install(&test.data_dir(), &[Helper::YtDlp, Helper::Ffmpeg]);
+    let player = |title: &str, above: u32, script: &str| {
+        Behaviour::page(format!(
+            "<title>{title}</title>
+             <style>body {{ margin: {above}px 0 0; background: #888 }}
+             video {{ display: block; width: 640px; height: 400px; background: #345 }}</style>
+             <video id=video></video>
+             <script>
+             const load = async () => {{ {script} }};
+             video.src = URL.createObjectURL(new MediaSource());
+             loaded = load().then(() => 'yes', String);
+             </script>"
+        ))
+    };
+    let typed = |kind: &str, file: Behaviour| Behaviour {
+        content_type: Some(kind.into()),
+        ..file
+    };
+
+    // A player that counts seconds, with a number against old answers.
+    let mut whole = Vec::new();
+    for number in 0..12_u8 {
+        let mut piece = vec![number; 2000];
+        (piece[0], piece[188]) = (0x47, 0x47);
+        whole.extend(&piece);
+        let time = f64::from(number) / 5.0;
+        let piece = typed("video/mp2t", Behaviour::contents(piece));
+        server.add(&format!("/get?t={time}"), piece);
+    }
+    let seconds = "for (let n = 1; n < 5; n++)
+        await (await fetch(`/get?t=${Math.round(n * 2) / 10}`)).arrayBuffer();";
+    let seconds = server.add("/seconds", player("Seconds", 40, seconds));
+
+    // One with a list of its pieces, in a frame from another site.
+    let sound = Behaviour::new(100_000);
+    let list = json!({"title": "list", "formats": [
+        {"format_id": "a", "ext": "mp4", "height": 360, "protocol": "https",
+         "url": server.add("/a", sound.clone())},
+    ]});
+    let list = typed(
+        "application/vnd.apple.mpegurl",
+        Behaviour::contents(list.to_string()),
+    );
+    server.add("/list", list);
+    let inside = server.add(
+        "/inside",
+        player("Inside", 0, "await (await fetch('/list')).text();"),
+    );
+    let around = format!(
+        "<title>Around</title><style>body {{ margin: 40px 0 0 }}
+         iframe {{ display: block; width: 640px; height: 400px; border: 0 }}</style>
+         <iframe src='{inside}'></iframe>"
+    );
+    let around = server.add("/around", Behaviour::page(around));
+    let around = around.replace("127.0.0.1", "localhost");
+
+    // And one that asks for parts of a file.
+    let mut file = vec![5; 90_000];
+    file[..12].copy_from_slice(b"\0\0\0\x18ftypmp42");
+    server.add(
+        "/file",
+        typed("video/mp4", Behaviour::contents(file.clone())),
+    );
+    let parts = "for (const start of [0, 30000, 60000])
+        await (await fetch(`/file?r=${Math.random()}`, {
+          headers: { Range: `bytes=${start}-${start + 29999}` },
+        })).arrayBuffer();";
+    let parts = server.add("/parts", player("Parts", 40, parts));
+
+    let mut firefox = Firefox::start(&test);
+    let extension = json!({"path": test.extension(), "temporary": true});
+    firefox.ask("Addon:Install", extension);
+    let folder = test.dir.path().join("oxihaul");
+    for (page, title, data, in_frame) in [
+        (seconds, "Seconds", whole, false),
+        (around, "Around", sound.read(0, 100_000), true),
+        (parts, "Parts", file, false),
+    ] {
+        firefox.go(&page);
+        if !in_frame {
+            wait("the player", || {
+                (firefox.run("return loaded") == "yes").then_some(())
+            });
+        }
+        sleep(Duration::from_millis(500));
+        // The button is above the right end of the video.
+        firefox.point(300, 200, false);
+        sleep(Duration::from_millis(300));
+        firefox.point(640 - 12, 40 - 2 - 12, false);
+        sleep(Duration::from_secs(4));
+        firefox.picture(title);
+        firefox.point(560, 40 - 2 + 4 + 4 + 22 + 12, true);
+        let made = folder.join(format!("{title}.mp4"));
+        wait(title, || made.exists().then_some(()));
+        assert!(fs::read(&made).unwrap() == data, "{title}");
+    }
+    firefox.quit();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Firefox and the internet"]
 async fn a_download_from_a_real_site() {

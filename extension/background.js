@@ -83,6 +83,10 @@ browser.runtime.onMessage.addListener((message, sender) => {
   if (message.inFrame) {
     return tellAround(message.inFrame, sender);
   }
+  if (message.isProtected) {
+    oxihaulStreams.protect(sender.tab.id, sender.frameId);
+    return undefined;
+  }
   const until = Date.now() + RECENT;
   if (message.skip) {
     skipUntil = until;
@@ -324,19 +328,30 @@ async function tellAround(video, sender) {
 
 /** Passes a request from the menu of a video on, and gives back the answer. */
 async function askAboutVideo(message, sender) {
-  const page = ({ url, media_url, framed }) => ({
-    url,
-    media_url,
-    // Some players only work inside the page that they belong to.
-    referer: sender.frameId === 0 && !framed ? undefined : sender.tab?.url,
-  });
+  // The window of the toolbar button asks about another tab.
+  const isOwn = sender.url === browser.runtime.getURL("popup.html");
+  const page = async ({ url, media_url, frame, tab: wanted, since }) => {
+    const tab = isOwn ? await browser.tabs.get(wanted) : sender.tab;
+    // A page shows the button for the videos in its frames too.
+    const from = isOwn ? undefined : (frame ?? sender.frameId);
+    const again = message.type === "start_media";
+    return {
+      url,
+      media_url,
+      // Some players only work inside the page that they belong to.
+      referer: isOwn || from === 0 ? undefined : tab.url,
+      // A file with a link of its own needs nothing else.
+      streams: media_url ? [] : oxihaulStreams.of(tab.id, from, since, again),
+      title: tab.title?.slice(0, 300),
+    };
+  };
   let request;
   switch (message.type) {
     case "list_formats":
-      request = { type: "list_formats", ...page(message) };
+      request = { type: "list_formats", ...(await page(message)) };
       break;
     case "start_media":
-      request = { type: "start_media", page: page(message.page), choice: message.choice };
+      request = { type: "start_media", page: await page(message.page), choice: message.choice };
       break;
     case "set_up_video":
       request = { type: "set_up_video" };

@@ -26,8 +26,8 @@ Firefox.
   is still the same. If a link has expired, paste a new one and the download continues
   from where it was.
 - **Video and audio.** Point at the button next to a video in Firefox and choose a size and a
-  file type, or only the sound: as the site has it, or as an MP3. Copy-protected video
-  never works.
+  file type, or only the sound: as the site has it, or as an MP3. This also works for many
+  players that load a video piece by piece. Copy-protected video never works.
 - **A link grabber.** Right-click a page in Firefox, or paste a link or a text, and
   choose from all the files in it. Filter them by group, type, size, name and site.
 - **A queue**, with as many downloads at once as you like, and a speed limit for all of
@@ -82,6 +82,9 @@ and choose **Get them** once. A third one, [Deno](https://deno.com), is optional
 more formats on YouTube. Oxihaul gets them from their projects' releases on GitHub, and only
 runs them if their checksums match.
 
+Some players load nothing before the video plays. If Oxihaul finds nothing to download,
+play the video for a moment and point at the button again.
+
 Video sites change often. If one stops working, open **Settings**, then **Video**, and
 update yt-dlp there. Videos that need an account don't work.
 
@@ -125,7 +128,8 @@ a download for everything you can do with it.
 
 Oxihaul has no telemetry. It connects only to the servers of your downloads, and to GitHub
 when you check for updates or get the programs for video. When you point at the button on a
-video, yt-dlp asks its site for the formats, without your cookies. When you use the link
+video, yt-dlp asks its site for the formats, without your cookies. Until then, the
+extension only remembers in memory what the players on open pages load. When you use the link
 grabber, Oxihaul asks the servers of the files it found for their sizes, also without your
 cookies.
 

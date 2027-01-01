@@ -67,6 +67,8 @@
   let spot;
   /** Videos in the frames of this page, by the number of the frame. */
   const inFrames = new Map();
+  /** When each video began, for what was loaded for it. */
+  const begun = new WeakMap();
   /** What the page around this one knows. */
   let told = "null";
   /** Whether that page shows the button. Not known before it answers. */
@@ -188,6 +190,7 @@
         return {
           url: location.href,
           media_url: /^https?:/i.test(file) ? file : undefined,
+          since: begun.get(element),
         };
       },
     }));
@@ -196,7 +199,7 @@
       if (!element.isConnected) {
         inFrames.delete(frame);
       } else if (isLarge(element)) {
-        others.push({ element, paused: false, shown, page: () => ({ ...page, framed: true }) });
+        others.push({ element, paused: false, shown, page: () => ({ ...page, frame }) });
       }
     }
     return [...own, ...others];
@@ -440,6 +443,12 @@
     // These don't bubble, but they can be caught on the way down.
     document.addEventListener(type, plan, true);
   }
+  document.addEventListener("loadstart", ({ target }) => begun.set(target, Date.now()), true);
+  document.addEventListener(
+    "encrypted",
+    () => browser.runtime.sendMessage({ isProtected: true }).catch(() => {}),
+    true,
+  );
   document.addEventListener("fullscreenchange", plan, true);
   addEventListener("scroll", plan, { capture: true, passive: true });
   addEventListener("resize", plan, { passive: true });

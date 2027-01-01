@@ -78,6 +78,7 @@ fn the_package_has_every_file() {
         "icon.svg",
         "links.js",
         "popup.html",
+        "streams.js",
         "video.js",
     ] {
         assert!(manifest.contains(name), "{name} isn't used");
