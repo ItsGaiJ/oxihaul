@@ -1,8 +1,29 @@
 //! Clicks links in a real Firefox, with the real extension, bridge and app.
 //!
 //! Firefox runs without a window, with an empty profile and a registration of
-//! its own, so nothing of the user's is touched. How to run it is in
-//! `extension/README.md`.
+//! its own, so nothing of the user's is touched.
+//!
+//! Build everything first, then run these one at a time:
+//!
+//! ```text
+//! cargo build --workspace
+//! cargo test -p oxihaul-app --test firefox -- --ignored downloads_go
+//! ```
+//!
+//! - `downloads_go`: what Oxihaul catches, and what stays with Firefox
+//! - `the_button`: the menu on videos, with a stand-in for yt-dlp
+//! - `the_menu`: files on the five pages in `crates/grabber/tests/pages`
+//! - `the_pieces`: players that load a video piece by piece
+//! - `the_popup`: the toolbar button, and downloads from the menu of a link
+//! - `real_site`: one file from the internet, whose link is in
+//!   `OXIHAUL_TEST_LINK`
+//!
+//! Set `OXIHAUL_FIREFOX` to the program if Firefox isn't in its usual place.
+//!
+//! To try the extension by hand, start `target/debug/oxihaul` once, which tells
+//! Firefox where the bridge is. Then open `about:debugging#/runtime/this-firefox`,
+//! choose "Load Temporary Add-on…" and pick `extension/manifest.json`. Firefox
+//! forgets it when it closes.
 
 use std::env;
 use std::fs;

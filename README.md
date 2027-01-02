@@ -65,14 +65,20 @@ never looks for updates by itself.
 
 ### Firefox
 
-Start Oxihaul once, so that Firefox can find it, then add the extension. The
-[extension's page](extension/README.md) says how, and which downloads stay with Firefox.
+Start Oxihaul once, so that Firefox can find it. Then open
+[Oxihaul's page in Firefox's add-on store](https://addons.mozilla.org/firefox/addon/oxihaul/)
+and choose **Add to Firefox**. Firefox keeps the extension up to date by itself.
+
+Firefox then lists what the extension passes on: browsing activity, website activity and
+website content. It all goes to Oxihaul on your own computer, as [Privacy](#privacy) explains.
 
 The button in Firefox's toolbar turns catching on and off, for all sites or only for the one
 you're on. While it's off, you can still right-click a link, a picture, a video or a sound
 and choose **Oxihaul** to download it.
 
-Hold **Alt** while clicking a link to leave that one download to Firefox.
+Hold **Alt** while clicking a link to leave that one download to Firefox. These always stay
+with Firefox: `blob:` and `data:` links, forms that use `POST`, and private windows, unless
+you allow the extension there. If Oxihaul can't take a download, Firefox downloads it as usual.
 
 ### Video
 
@@ -137,7 +143,8 @@ If you let Oxihaul count copied links, it keeps them in memory only, and forgets
 it ends. It ignores what password managers mark as secret.
 
 Firefox sends the cookies for a link along with it, because many sites need them. They are
-stored on your PC, sent only to that site, and deleted when the download finishes.
+stored on your PC, sent only to that site, and deleted when the download finishes. The
+[privacy policy](PRIVACY.md) lists everything that the extension passes on.
 
 ## Building from source
 

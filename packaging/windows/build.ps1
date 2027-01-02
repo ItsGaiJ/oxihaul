@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Builds everything for a Windows release, into target\package\out: the
-# installer, the portable zip, the Firefox extension and their checksums.
+# installer, the portable zip and their checksums. The Firefox extension goes
+# next to that folder: Mozilla has to sign it before Firefox takes it.
 # Needs PowerShell 7 and Inno Setup 7.
 param(
     # Inno Setup's compiler.
@@ -53,10 +54,10 @@ if ($LASTEXITCODE) { exit $LASTEXITCODE }
 Set-Content "$stage\portable.txt" 'This file makes Oxihaul keep its data in this folder.'
 Copy-Item "$PSScriptRoot\README.txt" $stage
 Compress-Archive $stage "$out\oxihaul-$Version-portable.zip"
-Compress-Archive ("manifest.json", "background.js", "formats.js", "links.js", "popup.html", "popup.js", "scan.js", "streams.js", "video.js", "icon.svg", "icon-off.svg", "_locales" | ForEach-Object { "$root\extension\$_" }) "$out\oxihaul-firefox-$extension.zip"
+Compress-Archive ("manifest.json", "background.js", "formats.js", "links.js", "popup.html", "popup.js", "scan.js", "streams.js", "video.js", "icon.svg", "icon-off.svg", "_locales" | ForEach-Object { "$root\extension\$_" }) "$work\oxihaul-firefox-$extension.zip"
 
 $sums = Get-ChildItem $out -File | Sort-Object Name | ForEach-Object {
     '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name
 }
 [System.IO.File]::WriteAllText("$out\SHA256SUMS.txt", ($sums -join "`n") + "`n")
-Get-ChildItem $out | Format-Table Name, Length
+Get-ChildItem $out, $work -File | Format-Table Name, Length
