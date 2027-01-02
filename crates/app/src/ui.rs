@@ -22,6 +22,7 @@ use slint::{
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::backend::{Command, Lists, When, percent};
+use crate::browser;
 use crate::copied::Copied;
 use crate::menu::{self, Deed, Item, Page, Spot};
 use crate::update::{self, Version};
@@ -396,6 +397,9 @@ impl Ui {
         main.on_choose(self.action_with(|ui, id| ui.choose(id)));
         main.on_add_link(self.action(|ui| ui.add_link()));
         main.on_open_settings(self.action(|ui| ui.open_settings()));
+        main.on_open_extension(
+            self.action(|ui| ui.send(Command::OpenPage(browser::EXTENSION_PAGE))),
+        );
         main.on_pause(self.action_with(|ui, id: i32| ui.send(Command::Pause(id.into()))));
         main.on_resume(self.action_with(|ui, id: i32| ui.send(Command::Resume(id.into()))));
         main.on_restart(self.action_with(|ui, id: i32| ui.send(Command::Restart(id.into()))));
@@ -1246,6 +1250,9 @@ impl Ui {
             }
         }));
         main.on_open_news(self.action(|ui| ui.send(Command::OpenPage(update::NEWS))));
+        main.on_open_extension(
+            self.action(|ui| ui.send(Command::OpenPage(browser::EXTENSION_PAGE))),
+        );
         main.on_open_licences(self.action(|ui| {
             if let Some(file) = licences() {
                 ui.send(Command::OpenOwn(file));

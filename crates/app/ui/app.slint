@@ -166,6 +166,7 @@ export component MainWindow inherits Window {
     callback choose(int);
     callback add-link;
     callback open-settings;
+    callback open-extension;
     callback pause(int);
     callback resume(int);
     callback restart(int);
@@ -533,9 +534,24 @@ export component MainWindow inherits Window {
                         background: Theme.card;
                         clip: true;
 
-                        if root.loaded && root.rows.length == 0: Text {
-                            text: root.filtered ? @tr("Nothing in this category") : @tr("No downloads yet");
-                            color: Theme.muted;
+                        if root.loaded && root.rows.length == 0: VerticalLayout {
+                            alignment: center;
+                            spacing: 8px;
+                            Text {
+                                text: root.filtered ? @tr("Nothing in this category") : @tr("No downloads yet");
+                                color: Theme.muted;
+                                horizontal-alignment: center;
+                            }
+
+                            if !root.filtered: HorizontalLayout {
+                                alignment: center;
+                                Button {
+                                    text: @tr("Get the Firefox extension");
+                                    clicked => {
+                                        root.open-extension();
+                                    }
+                                }
+                            }
                         }
 
                         Scroller {

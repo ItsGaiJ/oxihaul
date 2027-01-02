@@ -6,6 +6,9 @@ use oxihaul_protocol::{BRIDGE, EXTENSION};
 
 use crate::Result;
 
+/// Where people get the extension.
+pub const EXTENSION_PAGE: &str = "https://addons.mozilla.org/firefox/addon/oxihaul/";
+
 /// Registers the bridge next to this program, or repairs that.
 pub fn register(data_dir: &Path) -> Result<()> {
     let bridge = oxihaul_platform::sibling("oxihaul-bridge")?;
@@ -44,6 +47,12 @@ mod tests {
         let path = Path::new(manifest["path"].as_str().unwrap());
         assert!(path.is_absolute() && path.ends_with("é \"x\""));
         assert_eq!(manifest["allowed_extensions"][0], EXTENSION);
+    }
+
+    #[test]
+    fn the_readme_leads_to_the_same_page() {
+        let readme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md");
+        assert!(fs::read_to_string(readme).unwrap().contains(EXTENSION_PAGE));
     }
 
     #[test]

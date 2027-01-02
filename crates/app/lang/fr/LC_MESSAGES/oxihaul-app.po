@@ -259,6 +259,9 @@ msgstr "Rien dans cette catégorie"
 msgid "No downloads yet"
 msgstr "Aucun téléchargement"
 
+msgid "Get the Firefox extension"
+msgstr "Obtenir l'extension Firefox"
+
 msgid "Change…"
 msgstr "Changer…"
 

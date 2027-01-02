@@ -381,6 +381,7 @@ export component SettingsWindow inherits SmallWindow {
     callback check-update;
     callback install-update;
     callback open-news;
+    callback open-extension;
     callback open-licences;
 
     title: @tr("Settings");
@@ -875,6 +876,12 @@ export component SettingsWindow inherits SmallWindow {
                     enabled: root.update != Update.checking && root.update != Update.loading && root.update != Update.installing;
                     clicked => {
                         root.check-update();
+                    }
+                }
+                if root.update != Update.available: Button {
+                    text: @tr("Get the Firefox extension");
+                    clicked => {
+                        root.open-extension();
                     }
                 }
             }
