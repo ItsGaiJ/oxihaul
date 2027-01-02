@@ -60,6 +60,19 @@ fn every_text_is_translated() {
     assert_eq!(used, names(&english));
 }
 
+/// Mozilla counts what goes to a program on the same computer as well: links and
+/// pages, what someone downloads, and cookies with the rest of a page.
+#[test]
+fn it_says_what_it_passes_on() {
+    let gecko = &json("manifest.json")["browser_specific_settings"]["gecko"];
+    assert_eq!(
+        gecko["data_collection_permissions"],
+        serde_json::json!({
+            "required": ["browsingActivity", "websiteActivity", "websiteContent"]
+        })
+    );
+}
+
 #[test]
 fn the_package_has_every_file() {
     let script = folder().join("../packaging/windows/build.ps1");
@@ -67,7 +80,7 @@ fn the_package_has_every_file() {
     for entry in fs::read_dir(folder()).unwrap() {
         let name = entry.unwrap().file_name().into_string().unwrap();
         assert!(
-            name == "README.md" || script.contains(&format!("\"{name}\"")),
+            script.contains(&format!("\"{name}\"")),
             "{name} isn't packed"
         );
     }
